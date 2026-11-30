@@ -89,6 +89,10 @@ class OptionalUpdateChecker {
     }
   }
 }
+String getGeneratorPath() {
+  String appDir = File(Platform.resolvedExecutable).parent.path;
+  return '$appDir\\data\\flutter_assets\\assets\\bin\\generate_pdf_word.exe';
+}
 
 List<dynamic> globalStudentsData = [];
 Map<String, Map<String, String>> globalTuteursDb = {};
