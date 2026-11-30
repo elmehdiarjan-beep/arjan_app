@@ -1,0 +1,193 @@
+flutter.bat clean
+flutter.bat pub get
+flutter.bat run -d windows --release
+
+flutter.bat build windows
+
+flutter.bat doctor
+flutter.bat create --platforms=windows .
+
+void _refreshTeachersData({bool showSnackBar = true}) {
+
+flutter.bat pub add --dev change_app_package_name
+
+flutter.bat pub add --dev change_app_package_name
+dart run change_app_package_name:main com.arjan.admin_erp
+
+ARJAN-DEV-TEST-2026
+
+RHD
+
+بنزاليم
+
+PC
+
+
+حمرو
+
+ت إسلامية
+
+
+فريدي عبد الله
+
+
+طلاكة
+
+PC
+
+
+عفاك
+ماتعطينيش الكود كامل حيث طويل عطيني فقط الجزء القديم و الجزء لي نعوضو و إضافة الأجزاء 
+الجديدة و عطيني البلاصة فين نضيف و لا نمسح الأجزاء القدام
+
+flutter.bat pub run change_app_package_name:main com.arjan.yourAppName
+
+$env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"
+cd android
+.\gradlew --stop
+cd ..
+flutter.bat clean
+flutter.bat pub get
+flutter.bat build appbundle --release --no-tree-shake-icons
+
+
+C:\src\flutter\bin\flutter.bat doctor --android-licenses
+C:\src\flutter\bin\flutter.bat build appbundle --release
+
+flutter.bat clean
+flutter.bat pub get
+$env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"
+flutter.bat build appbundle --release
+
+
+taskkill /F /IM dart.exe
+taskkill /f /im java.exe
+taskkill /f /im javaw.exe
+taskkill /f /im msedge.exe
+
+Remove-Item -Path "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
+
+Get-ChildItem -Path "$env:TEMP" -Recurse -Force -ErrorAction SilentlyContinue | Remove-Item -Force -Recurse -ErrorAction SilentlyContinue
+
+
+Remove-Item pubspec.lock -ErrorAction SilentlyContinue
+
+$env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"
+Remove-Item -Force "android\app\src\main\java\io\flutter\plugins\GeneratedPluginRegistrant.java" -ErrorAction SilentlyContinue
+flutter.bat clean
+Remove-Item -Recurse -Force "android\.gradle" -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force "android\app\build" -ErrorAction SilentlyContinue
+flutter.bat pub get
+flutter.bat build apk --release
+
+
+
+flutter.bat pub upgrade --major-versions
+
+
+$env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"
+cd android
+.\gradlew.bat --stop
+cd ..
+flutter.bat clean
+flutter.bat build apk --release
+
+
+flutter.bat clean
+flutter.bat pub get
+$env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"
+flutter.bat build apk --release
+
+
+flutter.bat run
+
+
+dart pub global deactivate flutterfire_cli
+dart pub global activate flutterfire_cli
+
+$env:Path += ";C:\Users\ARJANHO\AppData\Local\Pub\Cache\bin"
+flutterfire configure
+
+explorer C:\Users\ARJANHO\AppData\Local\Pub\Cache
+flutter clean
+flutter pub upgrade
+
+
+flutter run -d chrome
+
+
+cd C:\arjan_app
+python gen.py
+
+
+flutter pub cache clean -f
+flutter clean
+flutter pub get
+flutter upgrade
+dart pub global deactivate flutterfire_cli
+dart pub global activate flutterfire_cli
+flutterfire configure
+
+
+
+
+$env:Path += ";C:\Users\ARJANHO\AppData\Roaming\npm"
+
+
+
+عاوتاني رجعتي ليا
+List>
+
+قلنا ليك كيتقبل غير
+List<dynamic>
+
+
+عاود عطيني التعديلات كاملة
+
+الكود الحالي الذي يسبب المشكلة و التصحيح
+
+
+ماتعطينيش الكود كامل حيث طويل عطيني فقط الجزء القديم و الجزء لي نعوضو و إضافة الأجزاء 
+الجديدة و عطيني البلاصة فين نضيف و لا نمسح الأجزاء القدام
+
+
+
+🛠️ الحل في إكسيل (في 3 خطوات سريعة):في شاشة Éditeur Power Query الظاهرة في صورتك: انظر إلى القائمة اليسرى تحت مجلد Requêtes d'assistance.   اضغط على الاستعلام المسمى Transformer le fichier exemple (أو Transform Sample File).   في القائمة اليمنى (ÉTAPES APPLIQUÉES)، اضغط على خطوة Navigation.   في شريط الصيغة أعلى الشاشة (fx)، ستجد كوداً مكتوباً كالتالي:   مقتطف الرمز= Source{[Item="1BACSHF-1", Kind="Sheet"]}[Data]
+قم بتغييره ليصبح:مقتطف الرمز= Source{0}[Data]
+اضغط Enter ثم انقر على Fermer et charger أعلى اليسار. وسيقوم إكسيل بدمج الـ 30 ملفاً 
+بنجاح في ثوا
+
+
+
+
+مزال خاص الخدمة
+
+عطيني الملاحظات و الحلول
+ملي كنقوليك بغيت هاد الشكل ديال الملف راه بغيت بحالو راه داكشي علاش كنا بغينا ندمجو بايثون مع التطبيق و لكن ماصدقاتش 
+ها الكود بايثون لي كيعطيني الملف كما هو لي بغيت 
+
+بلا ماتعطيني 
+import 'dart:math' as math;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+حيث كاين فالكود
+
+هاكود التطبيق
+
+
+windows app
+
+python -m pip install pyinstaller
+python -m PyInstaller --onefile generate_pdf_word.py
+
+
+flutter.bat clean
+flutter.bat pub get
+flutter.bat run -d windows --release
+
+
+flutter.bat pub add open_file

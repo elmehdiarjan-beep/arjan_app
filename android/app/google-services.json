@@ -1,0 +1,48 @@
+{
+  "project_info": {
+    "project_number": "371333839027",
+    "project_id": "arjanho",
+    "storage_bucket": "arjanho.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:371333839027:android:6c73b36b31d0693e6f98c6",
+        "android_client_info": {
+          "package_name": "com.arjan.admin_erp"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCEzbLkXKe5fpFElqPERz1ZcwzFLPxeO9Y"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:371333839027:android:3fc8c39cb24040ef6f98c6",
+        "android_client_info": {
+          "package_name": "com.arjan.teacher_app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCEzbLkXKe5fpFElqPERz1ZcwzFLPxeO9Y"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
