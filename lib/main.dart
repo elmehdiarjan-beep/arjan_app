@@ -1,6 +1,6 @@
 
 import 'dart:async';
-
+import 'package:http/http.dart' as http;
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -24,27 +24,65 @@ import 'package:printing/printing.dart';
 import 'package:open_file/open_file.dart';
 import 'firebase_options.dart';
 
-class OptionalUpdateChecker {
-  static const int latestBuildNumber = 6;
-  static const String playStoreUrl = 'https://play.google.com/store/apps/details?id=YOUR_PACKAGE_NAME';
+class UniversalUpdateChecker {
+  // 🟢 الرابط المباشر المحدث لـ Gist
+  static const String jsonConfigUrl = 'https://gist.githubusercontent.com/elmehdiarjan-beep/1c83f58751e78c6f002a2527567edafe/raw/version.json';
 
   static Future<void> checkForUpdate(BuildContext context) async {
-    PackageInfo packageInfo = await PackageInfo.fromPlatform();
-    int currentBuildNumber = int.parse(packageInfo.buildNumber);
+    try {
+      PackageInfo packageInfo = await PackageInfo.fromPlatform();
+      int currentBuildNumber = int.tryParse(packageInfo.buildNumber) ?? 0;
 
-    if (currentBuildNumber < latestBuildNumber) {
-      if (!context.mounted) return;
+      final response = await http.get(Uri.parse(jsonConfigUrl));
 
-      showDialog(
-        context: context,
-        barrierDismissible: true,
-        builder: (BuildContext context) {
-          return AlertDialog(
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body);
+        int latestBuildNumber = data['latest_build_number'] ?? 0;
+        String latestVersion = data['latest_version'] ?? '';
+
+        if (currentBuildNumber < latestBuildNumber) {
+          if (!context.mounted) return;
+
+          String targetUrl = _getPlatformUrl(data['urls']);
+
+          if (targetUrl.isNotEmpty) {
+            _showUpdateDialog(context, latestVersion, targetUrl);
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('Universal Update Check Error: $e');
+    }
+  }
+
+  static String _getPlatformUrl(Map<String, dynamic> urls) {
+    if (kIsWeb) {
+      return urls['github_release'] ?? '';
+    } else if (Platform.isAndroid) {
+      return urls['android_play_store'] ?? urls['github_release'] ?? '';
+    } else if (Platform.isIOS) {
+      return urls['ios_app_store'] ?? '';
+    } else if (Platform.isWindows) {
+      return urls['windows_store'] ?? urls['github_release'] ?? '';
+    } else if (Platform.isMacOS) {
+      return urls['github_release'] ?? '';
+    }
+    return urls['github_release'] ?? '';
+  }
+
+  static void _showUpdateDialog(BuildContext context, String version, String targetUrl) {
+    showDialog(
+      context: context,
+      barrierDismissible: true,
+      builder: (BuildContext context) {
+        return Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
             backgroundColor: const Color(0xFF1F2937),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
             title: const Row(
               children: [
-                Icon(Icons.mark_chat_unread_rounded, color: Color(0xFF38BDF8), size: 28),
+                Icon(Icons.system_update_rounded, color: Color(0xFF38BDF8), size: 28),
                 SizedBox(width: 10),
                 Text(
                   'تحديث جديد متوفر',
@@ -52,9 +90,9 @@ class OptionalUpdateChecker {
                 ),
               ],
             ),
-            content: const Text(
-              'يتوفر إصدار جديد من التطبيق يتضمن ميزات وإصلاحات جديدة. هل ترغب في التحديث الآن؟',
-              style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 14),
+            content: Text(
+              'يتوفر إصدار جديد ($version) من التطبيق. هل ترغب في التحديث الآن؟',
+              style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 14),
             ),
             actions: [
               TextButton(
@@ -72,9 +110,9 @@ class OptionalUpdateChecker {
                 ),
                 onPressed: () async {
                   Navigator.pop(context);
-                  final Uri url = Uri.parse(playStoreUrl);
-                  if (await canLaunchUrl(url)) {
-                    await launchUrl(url, mode: LaunchMode.externalApplication);
+                  final Uri uri = Uri.parse(targetUrl);
+                  if (await canLaunchUrl(uri)) {
+                    await launchUrl(uri, mode: LaunchMode.externalApplication);
                   }
                 },
                 child: const Text(
@@ -83,10 +121,10 @@ class OptionalUpdateChecker {
                 ),
               ),
             ],
-          );
-        },
-      );
-    }
+          ),
+        );
+      },
+    );
   }
 }
 String getGeneratorPath() {
@@ -12005,15 +12043,35 @@ class _SettingsPageState extends State<SettingsPage> {
 
 
 
-
 class WeeklyAbsenceBridgeService {
+
+  /// دالة مساعدة لجلب مسار ملف exe بشكل ديناميكي (سواء أثناء التطوير أو بعد التثبيت)
+  static Future<String> _getExePath() async {
+    final String appDir = File(Platform.resolvedExecutable).parent.path;
+
+    // الخيار 1: المسار بعد بناء التطبيق وتثبيته (داخل flutter_assets)
+    String exePath = '$appDir\\data\\flutter_assets\\assets\\bin\\generate_pdf_word.exe';
+
+    // الخيار 2: المسار المباشر بجهة الملف التنفيذي
+    if (!await File(exePath).exists()) {
+      exePath = '$appDir\\assets\\bin\\generate_pdf_word.exe';
+    }
+
+    // الخيار 3: المسار الاحتياطي أثناء التطوير (Development Mode)
+    if (!await File(exePath).exists()) {
+      exePath = '${Directory.current.path}\\assets\\bin\\generate_pdf_word.exe';
+    }
+
+    return exePath;
+  }
+
   static Future<void> generateWeeklyPdfWithPython({
     required String startDateStr,
     required List<String> selectedClasses,
     required List<dynamic> studentsData,
     required List<dynamic> timetableData,
     required String action,
-    String templateType = 'standard', // 1. إتاحة خيار نوع النموذج (افتراضياً ورقة عادية)
+    String templateType = 'standard',
     required String outputPdfPath,
   }) async {
     try {
@@ -12023,17 +12081,20 @@ class WeeklyAbsenceBridgeService {
         "students": studentsData,
         "timetable": timetableData,
         "action": action,
-        "template_type": templateType, // 2. إرسال نوع الورقة لملف التوليد
+        "template_type": templateType,
         "output_path": outputPdfPath,
       };
 
-      final tempJsonFile = File('${Directory.current.path}\\temp_params.json');
+      // 🟢 الحفظ في مجلد النظام المؤقت
+      final String tempPath = '${Directory.systemTemp.path}\\temp_params.json';
+      final tempJsonFile = File(tempPath);
       await tempJsonFile.writeAsString(jsonEncode(payload), encoding: utf8);
 
-      final String exePath = '${Directory.current.path}\\assets\\bin\\generate_pdf_word.exe';
+      // 🟢 جلب المسار الصحيح لـ exe
+      final String exePath = await _getExePath();
 
       if (!await File(exePath).exists()) {
-        throw Exception("لم يتم العثور على ملف generate_pdf_word.exe");
+        throw Exception("لم يتم العثور على ملف generate_pdf_word.exe في المسار:\n$exePath");
       }
 
       final ProcessResult result = await Process.run(exePath, [tempJsonFile.path]);
@@ -12049,13 +12110,13 @@ class WeeklyAbsenceBridgeService {
       rethrow;
     }
   }
+
   // دالة توليد أوراق السماح بالدخول الفارغة عبر ملف Python/Exe
   static Future<void> generateBlankAdmissionPermitPdf({
     required String outputPdfPath,
     String templateType = 'admission_permit',
   }) async {
     try {
-      // ✅ الجزء الجديد
       final prefs = await SharedPreferences.getInstance();
       final String schoolName = prefs.getString('saved_school_name') ?? prefs.getString('school_name') ?? '';
       final String directorate = (prefs.getString('saved_region_info') ?? prefs.getString('school_region') ?? '')
@@ -12069,13 +12130,16 @@ class WeeklyAbsenceBridgeService {
         "directorate": directorate,
       };
 
-      final tempJsonFile = File('${Directory.current.path}\\temp_params.json');
+      // 🟢 الحفظ في مجلد النظام المؤقت
+      final String tempPath = '${Directory.systemTemp.path}\\temp_params.json';
+      final tempJsonFile = File(tempPath);
       await tempJsonFile.writeAsString(jsonEncode(payload), encoding: utf8);
 
-      final String exePath = '${Directory.current.path}\\assets\\bin\\generate_pdf_word.exe';
+      // 🟢 جلب المسار الصحيح لـ exe
+      final String exePath = await _getExePath();
 
       if (!await File(exePath).exists()) {
-        throw Exception("لم يتم العثور على ملف generate_pdf_word.exe");
+        throw Exception("لم يتم العثور على ملف generate_pdf_word.exe في المسار:\n$exePath");
       }
 
       final ProcessResult result = await Process.run(exePath, [tempJsonFile.path]);
