@@ -1,7 +1,8 @@
+import 'services/update_checker_service.dart';
 import 'dart:ui' as ui;
 import 'package:flutter/rendering.dart';
 import 'dart:async';
-import 'package:http/http.dart' as http;
+
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -25,109 +26,7 @@ import 'package:printing/printing.dart';
 import 'package:open_file/open_file.dart';
 import 'firebase_options.dart';
 
-class UniversalUpdateChecker {
-  // 🟢 الرابط المباشر المحدث لـ Gist
-  static const String jsonConfigUrl = 'https://gist.githubusercontent.com/elmehdiarjan-beep/1c83f58751e78c6f002a2527567edafe/raw/version.json';
 
-  static Future<void> checkForUpdate(BuildContext context) async {
-    try {
-      PackageInfo packageInfo = await PackageInfo.fromPlatform();
-      int currentBuildNumber = int.tryParse(packageInfo.buildNumber) ?? 0;
-
-      final response = await http.get(Uri.parse(jsonConfigUrl));
-
-      if (response.statusCode == 200) {
-        final data = json.decode(response.body);
-        int latestBuildNumber = data['latest_build_number'] ?? 0;
-        String latestVersion = data['latest_version'] ?? '';
-
-        if (currentBuildNumber < latestBuildNumber) {
-          if (!context.mounted) return;
-
-          String targetUrl = _getPlatformUrl(data['urls']);
-
-          if (targetUrl.isNotEmpty) {
-            _showUpdateDialog(context, latestVersion, targetUrl);
-          }
-        }
-      }
-    } catch (e) {
-      debugPrint('Universal Update Check Error: $e');
-    }
-  }
-
-  static String _getPlatformUrl(Map<String, dynamic> urls) {
-    if (kIsWeb) {
-      return urls['github_release'] ?? '';
-    } else if (Platform.isAndroid) {
-      return urls['android_play_store'] ?? urls['github_release'] ?? '';
-    } else if (Platform.isIOS) {
-      return urls['ios_app_store'] ?? '';
-    } else if (Platform.isWindows) {
-      return urls['windows_store'] ?? urls['github_release'] ?? '';
-    } else if (Platform.isMacOS) {
-      return urls['github_release'] ?? '';
-    }
-    return urls['github_release'] ?? '';
-  }
-
-  static void _showUpdateDialog(BuildContext context, String version, String targetUrl) {
-    showDialog(
-      context: context,
-      barrierDismissible: true,
-      builder: (BuildContext context) {
-        return Directionality(
-          textDirection: TextDirection.rtl,
-          child: AlertDialog(
-            backgroundColor: const Color(0xFF1F2937),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-            title: const Row(
-              children: [
-                Icon(Icons.system_update_rounded, color: Color(0xFF38BDF8), size: 28),
-                SizedBox(width: 10),
-                Text(
-                  'تحديث جديد متوفر',
-                  style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold),
-                ),
-              ],
-            ),
-            content: Text(
-              'يتوفر إصدار جديد ($version) من التطبيق. هل ترغب في التحديث الآن؟',
-              style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 14),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text(
-                  'لاحقاً',
-                  style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 14),
-                ),
-              ),
-              ElevatedButton(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF0EA5E9),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                ),
-                onPressed: () async {
-                  Navigator.pop(context);
-                  final Uri uri = Uri.parse(targetUrl);
-                  if (await canLaunchUrl(uri)) {
-                    await launchUrl(uri, mode: LaunchMode.externalApplication);
-                  }
-                },
-                child: const Text(
-                  'تحديث الآن',
-                  style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.bold),
-                ),
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-}
 String getGeneratorPath() {
   String appDir = File(Platform.resolvedExecutable).parent.path;
   return '$appDir\\data\\flutter_assets\\assets\\bin\\generate_pdf_word.exe';
@@ -1133,6 +1032,9 @@ class _DashboardPageState extends State<DashboardPage> {
   void initState() {
     super.initState();
     _loadGlobalDataToMemory();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      UpdateCheckerService.checkForUpdate(context);
+    });
   }
 
 
