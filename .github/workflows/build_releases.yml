@@ -1,0 +1,45 @@
+﻿name: Build Windows and iOS Releases
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build_windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      - run: flutter pub get
+      - run: flutter build windows --release
+      - name: Zip Windows Release
+        run: Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath arjan_app_windows.zip
+      - name: Upload Windows to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: arjan_app_windows.zip
+
+  build_ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      - run: flutter pub get
+      - run: flutter build ios --release --no-codesign
+      - name: Package Unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/ios/iphoneos/Runner.app Payload/
+          zip -r arjan_app_ios.ipa Payload
+      - name: Upload iOS to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: arjan_app_ios.ipa

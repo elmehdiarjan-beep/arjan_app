@@ -184,6 +184,8 @@ windows app
 python -m pip install pyinstaller
 python -m PyInstaller --onefile generate_pdf_word.py
 
+python -m PyInstaller --onefile --add-data "permit_template.pdf;." --hidden-import admission_permit --collect-all arabic_reshaper --collect-all bidi generate_pdf_word.py
+
 
 flutter.bat clean
 flutter.bat pub get
@@ -191,3 +193,32 @@ flutter.bat run -d windows --release
 
 
 flutter.bat pub add open_file
+
+
+دب غاد نزيدو زر القن السري و غادي تكون فيها طباعة القن السري للتلميذ
+و زر اخر طباعة القن السري للولي 
+واحد الحاجة مهمة جدا ماتبدل تاحاجة فكود بايثون كلشي هو هداك ركز فقط على القن السري
+
+
+
+كاين مشكل واحد فقط هو المستوى الدراسي مخربق راه  القسم مربوط مع المستوى و ديك اقليم حيدها و تبقا غير بوجدور
+
+
+عفاك ماتقربش ليا  شي حاجة اخرى صلح فقط المشاكل لي قلت ليك لفوق
+
+
+
+git add .
+git commit -m "Update to version 1.0.3 - add pdf generator path fix"
+git push origin main
+
+https://github.com/elmehdiarjan-beep/arjan_app/releases
+
+v1.0.3
+
+v1.0.3 الإصدار
+
+
+arjan_app_setup
+
+

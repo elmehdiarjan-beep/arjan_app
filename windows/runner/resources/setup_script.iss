@@ -45,9 +45,16 @@ Source: "C:\Arjan_Ecosystem\arjan_admin_erp\build\windows\x64\runner\Release\*";
 Source: "C:\Arjan_Ecosystem\arjan_admin_erp\assets\bin\*"; DestDir: "{app}\assets\bin"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "C:\Arjan_Ecosystem\arjan_admin_erp\assets\bin\*"; DestDir: "{app}\data\flutter_assets\assets\bin"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+; 3. نقل ملف VC++ المؤقت لتثبيته أثناء الإعداد
+Source: "C:\Arjan_Ecosystem\arjan_admin_erp\assets\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
+
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+; تثبيت VC++ صامتاً في الخلفية قبل تشغيل البرنامج
+Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/passive /norestart"; StatusMsg: "جاري تثبيت مكونات النظام الأساسية (Visual C++)..."; Flags: waituntilterminated
+
+; تشغيل التطبيق بعد انتهاء التثبيت
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#DoubleAmp(MyAppName)}}"; Flags: nowait postinstall skipifsilent

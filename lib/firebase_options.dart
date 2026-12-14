@@ -39,6 +39,7 @@ class DefaultFirebaseOptions {
   );
 
   // 🟢 تم تحديث appId الخاص بتطبيق com.arjan.admin_erp
+
   static const FirebaseOptions android = FirebaseOptions(
     apiKey: 'AIzaSyCEzbLkXKe5fpFElqPERz1ZcwzFLPxeO9Y',
     appId: '1:371333839027:android:6c73b36b31d0693e6f98c6',
@@ -46,16 +47,14 @@ class DefaultFirebaseOptions {
     projectId: 'arjanho',
     storageBucket: 'arjanho.firebasestorage.app',
   );
-
   static const FirebaseOptions ios = FirebaseOptions(
     apiKey: 'AIzaSyAsVk9sLsupNK05qfzNVTmf1bmf7pRynm8',
-    appId: '1:371333839027:ios:61c95e8dfa6812326f98c6',
+    appId: '1:371333839027:ios:2963c24efcd6ad426f98c6',
     messagingSenderId: '371333839027',
     projectId: 'arjanho',
     storageBucket: 'arjanho.firebasestorage.app',
-    iosBundleId: 'com.example.arjanApp',
+    iosBundleId: 'com.arjan.admin-erp',
   );
-
   static const FirebaseOptions macos = FirebaseOptions(
     apiKey: 'AIzaSyAsVk9sLsupNK05qfzNVTmf1bmf7pRynm8',
     appId: '1:371333839027:ios:61c95e8dfa6812326f98c6',
@@ -67,11 +66,11 @@ class DefaultFirebaseOptions {
 
   static const FirebaseOptions windows = FirebaseOptions(
     apiKey: 'AIzaSyCjxg59yk4E_xnZT0HAIwL0izc2Wt7AQnA',
-    appId: '1:371333839027:web:8d4914010f37e9fb6f98c6',
+    appId: '1:371333839027:web:b027e87c05212beb6f98c6',
     messagingSenderId: '371333839027',
     projectId: 'arjanho',
     authDomain: 'arjanho.firebaseapp.com',
     storageBucket: 'arjanho.firebasestorage.app',
-    measurementId: 'G-FZ43ZH3CX0',
+    measurementId: 'G-H08VJ2HEQS',
   );
 }
