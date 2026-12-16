@@ -18,12 +18,13 @@ jobs:
           channel: 'stable'
       - run: flutter pub get
       - run: flutter build windows --release
-      - name: Zip Windows Release
-        run: Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath arjan_app_windows.zip
-      - name: Upload Windows to Release
+      - name: Build Windows Installer (Inno Setup)
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" windows_installer.iss
+      - name: Upload Windows Installer to Release
         uses: softprops/action-gh-release@v2
         with:
-          files: arjan_app_windows.zip
+          files: Arjan_Admin_ERP_Setup.exe
 
   build_ios:
     runs-on: macos-latest
