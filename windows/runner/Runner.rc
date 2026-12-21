@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.example" "\0"
-            VALUE "FileDescription", "arjan_app" "\0"
+            VALUE "CompanyName", "Arjan" "\0"
+            VALUE "FileDescription", "أرجان للتدبير الإداري" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "arjan_app" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.example. All rights reserved." "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Arjan. All rights reserved." "\0"
             VALUE "OriginalFilename", "arjan_app.exe" "\0"
-            VALUE "ProductName", "arjan_app" "\0"
+            VALUE "ProductName", "أرجان للتدبير الإداري" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END
