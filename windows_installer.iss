@@ -1,6 +1,6 @@
 [Setup]
 AppName=أرجان للتدبير المدرسي
-AppVersion=1.2.3
+AppVersion=1.2.4
 AppPublisher=ARJAN
 DefaultDirName={autopf}\ArjanAdminERP
 DefaultGroupName=أرجان للتدبير المدرسي

@@ -2,7 +2,7 @@ name: arjan_app
 description: "نظام أرجان الذكي للتدبير المدرسي والأتمتة"
 publish_to: 'none'
 
-version: 1.2.3+12
+version: 1.2.4+13
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
@@ -67,3 +67,4 @@ flutter:
     - assets/fonts/Amiri-Bold.ttf
     - assets/bin/
     - assets/bin/generate_pdf_word.exe
+    - assets/images/coat_of_arms.png

@@ -66,3 +66,7 @@ dependencies {
 flutter {
     source = "../.."
 }
+
+tasks.withType<JavaCompile> {
+    options.encoding = "UTF-8"
+}
