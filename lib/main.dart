@@ -787,7 +787,7 @@ class ScalableSchoolCloudService {
 class GitHubInAppUpdater {
   static const String repoOwner = 'elmehdiarjan-beep';
   static const String repoName = 'arjan_app';
-  static const String currentVersion = '2.0.3'; // رقم النسخة الحالية
+  static const String currentVersion = '2.0.4'; // رقم النسخة الحالية
 
   static Future<void> checkAndInstallUpdate(BuildContext context, {bool silentIfLatest = false}) async {
     try {
@@ -1822,10 +1822,6 @@ Widget buildAdminContactItem(
                 InkWell(
                   onTap: () => _launchContactAction(controller.text, 'sms', context: context),
                   child: CircleAvatar(radius: 13, backgroundColor: const Color(0xFF0284C7), child: const Icon(Icons.sms, size: 12, color: Colors.white)),
-                ),
-                InkWell(
-                  onTap: () => _launchContactAction(controller.text, 'copy', context: context),
-                  child: const CircleAvatar(radius: 13, backgroundColor: Color(0xFF374151), child: Icon(Icons.copy, size: 12, color: Color(0xFFFDE047))),
                 ),
               ],
             ),
@@ -3955,20 +3951,22 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
     return WeeklyAbsenceBridgeService._detectIsFemale(g, nm);
   }
 
-  Uri _buildSmsUri(String pathOrPhones, String body) {
-    return Uri.parse(
-      'sms:$pathOrPhones?body=${Uri.encodeComponent(body)}',
-    );
-  }
+
 
   Future<bool> _launchSmsOrCopyFallback(
       String pathOrPhones,
       String body, {
         String? errorText,
       }) async {
-    final smsUri = _buildSmsUri(pathOrPhones, body);
+    final encodedBody = Uri.encodeComponent(body);
+    final smsUri = Uri.parse('sms:$pathOrPhones?body=$encodedBody');
+    final smstoUri = Uri.parse('smsto:$pathOrPhones?body=$encodedBody');
     try {
       final launched = await launchUrl(smsUri, mode: LaunchMode.externalApplication);
+      if (launched) return true;
+    } catch (_) {}
+    try {
+      final launched = await launchUrl(smstoUri, mode: LaunchMode.externalApplication);
       if (launched) return true;
     } catch (_) {}
     if (!kIsWeb && Platform.isWindows) {
@@ -3985,6 +3983,7 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
     }
     return _launchExternalFast(
       smsUri,
+      fallbackUri: smstoUri,
       errorText: errorText ?? '❌ تعذر فتح تطبيق الرسائل النصية',
     );
   }
@@ -4450,12 +4449,12 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
         final String childWord = isFem ? 'ابنتكم' : 'ابنكم';
         final String personalMsg =
             'السلام عليكم، نخبركم بتسجيل غياب $childWord $stWord (${st['name']}) عن الحصص الدراسية لهذا اليوم. المرجو تبرير الغياب لتفادي الإجراءات الإدارية.';
-        await _recordNotificationInArchive(
+        unawaited(_recordNotificationInArchive(
           studentCode: (st['code'] ?? '').toString(),
           messageContent: personalMsg,
           category: 'ملف الغياب والتأخر المتكرر',
           communicationType: 'SMS الغياب اليومي 📱',
-        );
+        ));
       }
     }
 
@@ -4807,12 +4806,17 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
   }
 
   String _pickSingleValidPhone(Map<dynamic, dynamic> student) {
-    for (final key in ['tuteur_phone', 'father_phone', 'mother_phone']) {
-      final raw = (student[key] ?? '').toString().trim();
-      final extracted = extractPhoneNumbers(raw);
-      if (extracted.isNotEmpty) return extracted.first;
-      final cleaned = _cleanPhoneForCallOrSms(raw);
-      if (cleaned.length >= 9) return cleaned;
+    final code = (student['code'] ?? '').toString().trim();
+    final tInfo = globalTuteursDb[code] ??
+        (_globalTuteurDatabase[code] is Map
+            ? Map<dynamic, dynamic>.from(_globalTuteurDatabase[code] as Map)
+            : const {});
+    for (final src in [student, tInfo]) {
+      for (final key in ['tuteur_phone', 'father_phone', 'mother_phone']) {
+        final raw = (src[key] ?? '').toString().trim();
+        final norm = normalizeMoroccanPhone(raw);
+        if (norm.length >= 9) return norm;
+      }
     }
     return '';
   }
@@ -4890,13 +4894,6 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
         continue;
       }
 
-      await _recordNotificationInArchive(
-        studentCode: studentCode,
-        messageContent: msg,
-        category: 'تقارير التتبع والمردودية',
-        communicationType: isWhatsApp ? 'واتساب (نقط) 🟢' : 'SMS (نقط) 📱',
-      );
-
       final bool opened;
       if (isWhatsApp) {
         final uri = Uri.parse('https://wa.me/$waPhone?text=${Uri.encodeComponent(msg)}');
@@ -4913,7 +4910,15 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
           errorText: '⚠️ تعذر فتح تطبيق الرسائل SMS للرقم $smsPhone',
         );
       }
-      if (opened) sentCount++;
+      if (opened) {
+        sentCount++;
+        unawaited(_recordNotificationInArchive(
+          studentCode: studentCode,
+          messageContent: msg,
+          category: 'تقارير التتبع والمردودية',
+          communicationType: isWhatsApp ? 'واتساب (نقط) 🟢' : 'SMS (نقط) 📱',
+        ));
+      }
 
       if (grade == 0 && teacherPhone.length >= 9) {
         if (!mounted) break;
@@ -4950,27 +4955,29 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
           final String smsT = toLocalMoroccanPhone(teacherPhone);
           if (waT.length >= 9) {
             String teacherMsg = 'السلام عليكم الأستاذ(ة) المحترم(ة) $teacherName، المرجو إعداد تقرير النقطة صفر (0) الخاص بالتلميذ(ة) $name في قسم $className مادة $subject ($examLabel)، وذلك لإرفاقه مع أوراق تحرير الفروض. شكراً لتعاونكم.';
-            await _saveTeacherLogFromParentsPortal(
-              smsT,
-              teacherMsg,
-              'ملف تتبع المردودية والنقط',
-              isWhatsApp ? 'واتساب 🟢' : 'SMS 📱',
-            );
-
+            final bool teacherOpened;
             if (isWhatsApp) {
               final Uri tUri = Uri.parse('https://wa.me/$waT?text=${Uri.encodeComponent(teacherMsg)}');
               final Uri tFallback = Uri.parse('whatsapp://send?phone=$waT&text=${Uri.encodeComponent(teacherMsg)}');
-              await _launchExternalFast(
+              teacherOpened = await _launchExternalFast(
                 tUri,
                 fallbackUri: tFallback,
                 errorText: '⚠️ تعذر فتح واتساب للأستاذ(ة) $teacherName ($smsT)',
               );
             } else {
-              await _launchSmsOrCopyFallback(
+              teacherOpened = await _launchSmsOrCopyFallback(
                 smsT,
                 teacherMsg,
                 errorText: '⚠️ تعذر فتح SMS للأستاذ(ة) $teacherName ($smsT)',
               );
+            }
+            if (teacherOpened) {
+              unawaited(_saveTeacherLogFromParentsPortal(
+                smsT,
+                teacherMsg,
+                'ملف تتبع المردودية والنقط',
+                isWhatsApp ? 'واتساب 🟢' : 'SMS 📱',
+              ));
             }
           }
         }
@@ -5943,14 +5950,20 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
       await prefs.setString('backup_pending_massar_$_schoolCode', jsonEncode(globalPendingMassarEdits));
     }
 
+    if (_schoolCode.isEmpty) return;
     if (targetStudentCode != null &&
         targetStudentCode.isNotEmpty &&
         _studentLogs.containsKey(targetStudentCode)) {
-      await ScalableSchoolCloudService.saveSingleStudentArchive(
-        _schoolCode,
-        targetStudentCode,
-        Map<String, dynamic>.from(_studentLogs[targetStudentCode]),
-      );
+      try {
+        await (ScalableSchoolCloudService.saveSingleStudentArchive(
+          _schoolCode,
+          targetStudentCode,
+          Map<String, dynamic>.from(_studentLogs[targetStudentCode]),
+        ) as Future<dynamic>)
+            .timeout(const Duration(seconds: 5));
+      } catch (e) {
+        debugPrint('Cloud student archive sync skipped: $e');
+      }
     } else {
       final entries = _studentLogs.entries.toList();
       for (int i = 0; i < entries.length; i += 400) {
@@ -6361,23 +6374,22 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
           .replaceAll(r'$passTuteur', passTuteur)
           .replaceAll(r'$passEleve', passEleve);
 
-      if (code.isNotEmpty) {
-        await _recordNotificationInArchive(
-          studentCode: code,
-          messageContent: personalizedMsg,
-          category: category,
-          communicationType: 'واتساب جماعي 🟢',
-        );
-      }
-
       String encodedMsg = Uri.encodeComponent(personalizedMsg);
       final Uri waUri = Uri.parse('https://wa.me/$waPhone?text=$encodedMsg');
       final Uri waAppUri = Uri.parse('whatsapp://send?phone=$waPhone&text=$encodedMsg');
-      await _launchExternalFast(
+      final bool opened = await _launchExternalFast(
         waUri,
         fallbackUri: waAppUri,
         errorText: '❌ تعذر فتح تطبيق واتساب للرقم $waPhone',
       );
+      if (opened && code.isNotEmpty) {
+        unawaited(_recordNotificationInArchive(
+          studentCode: code,
+          messageContent: personalizedMsg,
+          category: category,
+          communicationType: 'واتساب جماعي 🟢',
+        ));
+      }
 
       if (i < recipients.length - 1) {
         if (!mounted) break;

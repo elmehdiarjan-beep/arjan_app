@@ -894,18 +894,18 @@ def generate_custom_weekly_pdf(
                 remove_all_borders(row_admin[c_idx])
                 c_idx += 1
 
-_append_weekly_legal_note(doc, total_students_count)
+        _append_weekly_legal_note(doc, total_students_count)
 
-docx_path = os.path.join(tempfile.gettempdir(), f"temp_grilles_{os.getpid()}.docx")
-doc.save(docx_path)
-convert_docx_to_pdf_safe(docx_path, output_pdf_path)
-if os.path.exists(docx_path):
-    os.remove(docx_path)
-if action == 'print':
-    try:
-        os.startfile(output_pdf_path, 'print')
-    except Exception:
-        os.startfile(output_pdf_path)
+    docx_path = os.path.join(tempfile.gettempdir(), f"temp_grilles_{os.getpid()}.docx")
+    doc.save(docx_path)
+    convert_docx_to_pdf_safe(docx_path, output_pdf_path)
+    if os.path.exists(docx_path):
+        os.remove(docx_path)
+    if action == 'print':
+        try:
+            os.startfile(output_pdf_path, 'print')
+        except Exception:
+            os.startfile(output_pdf_path)
 
 
 def generate_standard_weekly_pdf(
