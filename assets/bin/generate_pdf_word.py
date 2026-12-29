@@ -4,6 +4,7 @@ import json
 import re
 import math
 import base64
+import tempfile
 import pandas as pd
 from datetime import datetime, timedelta
 import pythoncom
@@ -135,20 +136,24 @@ FEMALE_NAMES = {
 
 
 def fix_bidi_parentheses(html_text):
-    """منع انعكاس الأقواس مثل الأستاذ(ة) أو (أ) أو (a) في محرك العرض العربي"""
+    """منع انعكاس الأقواس مثل الأستاذ(ة) أو (أ) أو (a) في محرك العرض العربي مع تجاهل CSS و JS"""
     if not html_text:
         return html_text
 
     def _wrap_paren(match):
         inner = match.group(1)
         if re.search(r'[A-Za-z0-9✓]', inner) and not re.search(r'[\u0600-\u06FF]', inner):
-            return f'<span style="unicode-bidi: isolate; direction: ltr; display: inline;">({inner})</span>'
-        return f'<span style="unicode-bidi: isolate; direction: rtl; display: inline;">&#x2067;({inner})&#x2069;</span>'
+            return f'<span dir="ltr" style="unicode-bidi: embed; direction: ltr; display: inline;">({inner})</span>'
+        return f'<span dir="rtl" style="unicode-bidi: embed; direction: rtl; display: inline;">&rlm;(&rlm;{inner}&rlm;)&rlm;</span>'
 
-    parts = re.split(r'(<[^>]+>)', html_text)
-    for i in range(0, len(parts), 2):
-        parts[i] = re.sub(r'\(([^()\n]{1,35})\)', _wrap_paren, parts[i])
-    return ''.join(parts)
+    blocks = re.split(r'(<style\b[^>]*>.*?</style>|<script\b[^>]*>.*?</script>)', html_text, flags=re.IGNORECASE | re.DOTALL)
+    for b_idx in range(0, len(blocks), 2):
+        parts = re.split(r'(<[^>]+>)', blocks[b_idx])
+        for i in range(0, len(parts), 2):
+            if parts[i]:
+                parts[i] = re.sub(r'\(([^()\n]{1,40})\)', _wrap_paren, parts[i])
+        blocks[b_idx] = ''.join(parts)
+    return ''.join(blocks)
 
 
 def get_level_from_code(code):
@@ -228,6 +233,9 @@ def get_level_from_code(code):
 
 def set_cell_margins(cell, top=0, bottom=0, left=1, right=1):
     tcPr = cell._tc.get_or_add_tcPr()
+    existing_tcMar = tcPr.find(qn('w:tcMar'))
+    if existing_tcMar is not None:
+        tcPr.remove(existing_tcMar)
     tcMar = OxmlElement('w:tcMar')
     for m_name, m_val in (('top', top), ('bottom', bottom), ('left', left), ('right', right)):
         node = OxmlElement(f'w:{m_name}')
@@ -314,12 +322,17 @@ def format_teacher_name(raw_teacher):
 
 
 def fix_word_bidi_text(text):
-    """منع انعكاس الأقواس مثل (أ) أو (ب) داخل ملفات Word"""
+    """منع انعكاس الأقواس مثل الأستاذ(ة) أو (أ) أو (ب) داخل ملفات Word"""
     if not text:
         return text
     s = str(text)
     if re.search(r'[\u0600-\u06FF]', s):
-        s = re.sub(r'\(([^()\n]+)\)', lambda m: f"\u200f(\u200f{m.group(1)}\u200f)\u200f", s)
+        def _repl(m):
+            inner = m.group(1)
+            if re.search(r'[A-Za-z0-9]', inner) and not re.search(r'[\u0600-\u06FF]', inner):
+                return f"\u200e({inner})\u200e"
+            return f"\u200f(\u200f{inner}\u200f)\u200f"
+        s = re.sub(r'\(([^()\n]+)\)', _repl, s)
     return s
 
 
@@ -498,7 +511,35 @@ def get_cached_flutter_db(cache_db_path):
         _CACHE['cache_db_mtime'] = mtime
     return _CACHE['cache_db_data'] or {}
 
-
+WEEKLY_LEGAL_NOTE = (
+    'ملاحظة هامة: التلاميذ المشار إليهم أعلاه، موضوع مسطرة تتبع إداري وتربوي جارية '
+    '(مواظبة / سلوك / تسوية وضعية)؛ يُمنع السماح لهم بولوج القسم إلا بعد الإدلاء ببطاقة الدخول '
+    'المؤشر عليها من الإدارة. كما نُذكّر بأن جميع التقارير وساعات التغيب والملاحظات المسجلة '
+    'تُضمَّن رسمياً وبصفة دائمة في الملف المدرسي للتلميذ، وتُحال على مجلس القسم لترتيب كافة '
+    'الآثار التربوية والتقويمية والتأديبية الجاري بها العمل طبقاً للنظام الداخلي والمذكرات الوزارية المنظمة.'
+)
+def _append_weekly_legal_note(doc, students_count):
+    note_fs = 7.0 if students_count <= 28 else (6.3 if students_count <= 36 else (5.7 if students_count <= 44 else 5.2))
+    p_note = doc.add_paragraph()
+    p_note.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+    p_note.paragraph_format.space_before = Pt(3)
+    p_note.paragraph_format.space_after = Pt(0)
+    p_note.paragraph_format.line_spacing = 0.95
+    p_note._p.get_or_add_pPr().append(parse_xml(f'<w:bidi {nsdecls("w")}/>'))
+    pPr = p_note._p.get_or_add_pPr()
+    pBdr = parse_xml(
+        f'<w:pBdr {nsdecls("w")}>'
+        f'<w:top w:val="single" w:sz="4" w:space="2" w:color="444444"/>'
+        f'</w:pBdr>'
+    )
+    pPr.append(pBdr)
+    run = p_note.add_run(fix_word_bidi_text(WEEKLY_LEGAL_NOTE))
+    run.font.name = 'Times New Roman'
+    run.font.size = Pt(note_fs)
+    run.bold = True
+    rPr = run._element.get_or_add_rPr()
+    rPr.rFonts.set(qn('w:cs'), 'Times New Roman')
+    rPr.append(OxmlElement('w:rtl'))
 def generate_custom_weekly_pdf(
         start_date_str,
         selected_classes,
@@ -543,10 +584,10 @@ def generate_custom_weekly_pdf(
     section.orientation = WD_ORIENT.LANDSCAPE
     section.page_width = Cm(29.7)
     section.page_height = Cm(21.0)
-    section.top_margin = Cm(0.4)
-    section.bottom_margin = Cm(0.4)
-    section.left_margin = Cm(2.0)
-    section.right_margin = Cm(2.0)
+    section.top_margin = Cm(0.28)
+    section.bottom_margin = Cm(0.28)
+    section.left_margin = Cm(1.8)
+    section.right_margin = Cm(1.8)
 
     for idx_sheet, target_sheet in enumerate(selected_classes):
         students = []
@@ -618,8 +659,8 @@ def generate_custom_weekly_pdf(
         name_width_cm = max(3.0, max_name_len * 0.135)
         total_students_count = len(valid_names)
         total_rows_to_fit = total_students_count + 4
-        available_height_cm = 16.5
-        row_h_cm = min(0.48, max(0.3, available_height_cm / total_rows_to_fit))
+        available_height_cm = 15.0
+        row_h_cm = min(0.46, max(0.27, available_height_cm / total_rows_to_fit))
         row_h_twips = int(row_h_cm * 567)
 
         if idx_sheet > 0:
@@ -628,10 +669,10 @@ def generate_custom_weekly_pdf(
             sec.orientation = WD_ORIENT.LANDSCAPE
             sec.page_width = Cm(29.7)
             sec.page_height = Cm(21.0)
-            sec.top_margin = Cm(0.4)
-            sec.bottom_margin = Cm(0.4)
-            sec.left_margin = Cm(2.0)
-            sec.right_margin = Cm(2.0)
+            sec.top_margin = Cm(0.28)
+            sec.bottom_margin = Cm(0.28)
+            sec.left_margin = Cm(1.8)
+            sec.right_margin = Cm(1.8)
 
         header_table = doc.add_table(rows=1, cols=3)
         header_table.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -747,32 +788,33 @@ def generate_custom_weekly_pdf(
             r_cells = r_row.cells
             is_suspended = bool(st_name and str(st_name).strip().lower() in suspended_set)
             susp_bg = 'E5E7EB' if is_suspended else None
-            if st_name:
-                curr_num = str(student_counter)
-                format_cell(r_cells[0], curr_num, bold=True, font_size=9.0, bg_color=susp_bg, align=WD_ALIGN_PARAGRAPH.CENTER, nowrap=True)
-                student_counter += 1
-            else:
-                curr_num = ''
-                format_cell(r_cells[0], '', font_size=9.0, align=WD_ALIGN_PARAGRAPH.CENTER, nowrap=True)
+        if st_name:
+            curr_num = str(student_counter)
+            ret_display = f"{curr_num}*" if is_suspended else curr_num
+            format_cell(r_cells[0], ret_display, bold=True, font_size=(8.0 if is_suspended else 9.0), bg_color=susp_bg, align=WD_ALIGN_PARAGRAPH.CENTER, nowrap=True)
+            student_counter += 1
+        else:
+            curr_num = ''
+            format_cell(r_cells[0], '', font_size=9.0, align=WD_ALIGN_PARAGRAPH.CENTER, nowrap=True)
 
-            format_cell(r_cells[1], st_name, font_size=9.0, bg_color=susp_bg, align=WD_ALIGN_PARAGRAPH.RIGHT, nowrap=True, pad_right=80)
+        format_cell(r_cells[1], st_name, bold=is_suspended, font_size=9.0, bg_color=susp_bg, align=WD_ALIGN_PARAGRAPH.RIGHT, nowrap=True, pad_right=80)
 
-            c_idx = 2
-            for i, day_ar in enumerate(active_days_ordered):
-                day_num_cell = r_cells[c_idx]
-                format_cell(day_num_cell, curr_num if curr_num else '', font_size=8.0, font_color=clear_gray_color, align=WD_ALIGN_PARAGRAPH.CENTER, nowrap=True)
-                day_num_cell.width = Cm(0.35)
+        c_idx = 2
+        for i, day_ar in enumerate(active_days_ordered):
+            day_num_cell = r_cells[c_idx]
+            format_cell(day_num_cell, curr_num if curr_num else '', font_size=8.0, font_color=clear_gray_color, align=WD_ALIGN_PARAGRAPH.CENTER, nowrap=True)
+            day_num_cell.width = Cm(0.35)
+            c_idx += 1
+            for _ in active_slots_per_day[day_ar]:
+                slot_cell = r_cells[c_idx]
+                format_cell(slot_cell, '', font_size=9.0, nowrap=True)
+                slot_cell.width = Cm(row_h_cm)
                 c_idx += 1
-                for _ in active_slots_per_day[day_ar]:
-                    slot_cell = r_cells[c_idx]
-                    format_cell(slot_cell, '', font_size=9.0, nowrap=True)
-                    slot_cell.width = Cm(row_h_cm)
-                    c_idx += 1
-                if i < len(active_days_ordered) - 1:
-                    spacer_cell = r_cells[c_idx]
-                    format_cell(spacer_cell, '', bg_color='FFFFFF')
-                    remove_all_borders(spacer_cell)
-                    c_idx += 1
+            if i < len(active_days_ordered) - 1:
+                spacer_cell = r_cells[c_idx]
+                format_cell(spacer_cell, '', bg_color='FFFFFF')
+                remove_all_borders(spacer_cell)
+                c_idx += 1
 
         row_abs = table.rows[len(students) + 2].cells
         row_abs[0].merge(row_abs[1])
@@ -852,16 +894,18 @@ def generate_custom_weekly_pdf(
                 remove_all_borders(row_admin[c_idx])
                 c_idx += 1
 
-    docx_path = os.path.abspath(f"temp_grilles_{os.getpid()}.docx")
-    doc.save(docx_path)
-    convert_docx_to_pdf_safe(docx_path, output_pdf_path)
-    if os.path.exists(docx_path):
-        os.remove(docx_path)
-    if action == 'print':
-        try:
-            os.startfile(output_pdf_path, 'print')
-        except Exception:
-            os.startfile(output_pdf_path)
+_append_weekly_legal_note(doc, total_students_count)
+
+docx_path = os.path.join(tempfile.gettempdir(), f"temp_grilles_{os.getpid()}.docx")
+doc.save(docx_path)
+convert_docx_to_pdf_safe(docx_path, output_pdf_path)
+if os.path.exists(docx_path):
+    os.remove(docx_path)
+if action == 'print':
+    try:
+        os.startfile(output_pdf_path, 'print')
+    except Exception:
+        os.startfile(output_pdf_path)
 
 
 def generate_standard_weekly_pdf(
@@ -906,8 +950,8 @@ def generate_standard_weekly_pdf(
     section.orientation = WD_ORIENT.LANDSCAPE
     section.page_width = Cm(29.7)
     section.page_height = Cm(21.0)
-    section.top_margin = Cm(0.4)
-    section.bottom_margin = Cm(0.4)
+    section.top_margin = Cm(0.28)
+    section.bottom_margin = Cm(0.28)
     section.left_margin = Cm(0.8)
     section.right_margin = Cm(0.8)
 
@@ -958,8 +1002,8 @@ def generate_standard_weekly_pdf(
         name_width_cm = 3.2
         total_students_count = len(valid_names)
         total_rows_to_fit = total_students_count + 4
-        available_height_cm = 16.5
-        row_h_cm = min(0.48, max(0.3, available_height_cm / total_rows_to_fit))
+        available_height_cm = 15.0
+        row_h_cm = min(0.46, max(0.27, available_height_cm / total_rows_to_fit))
         row_h_twips = int(row_h_cm * 567)
 
         if idx_sheet > 0:
@@ -968,8 +1012,8 @@ def generate_standard_weekly_pdf(
             sec.orientation = WD_ORIENT.LANDSCAPE
             sec.page_width = Cm(29.7)
             sec.page_height = Cm(21.0)
-            sec.top_margin = Cm(0.4)
-            sec.bottom_margin = Cm(0.4)
+            sec.top_margin = Cm(0.28)
+            sec.bottom_margin = Cm(0.28)
             sec.left_margin = Cm(0.8)
             sec.right_margin = Cm(0.8)
 
@@ -1098,8 +1142,8 @@ def generate_standard_weekly_pdf(
             is_suspended = bool(st_name and str(st_name).strip().lower() in suspended_set)
             susp_bg = 'E5E7EB' if is_suspended else None
             if is_suspended:
-                format_cell(r_cells[0], curr_num, bold=True, font_size=9.0, bg_color=susp_bg, align=WD_ALIGN_PARAGRAPH.CENTER, nowrap=True)
-            format_cell(r_cells[1], st_name, font_size=9.0, bg_color=susp_bg, align=WD_ALIGN_PARAGRAPH.RIGHT, nowrap=True, pad_right=80)
+                format_cell(r_cells[0], f"{curr_num}*", bold=True, font_size=8.0, bg_color=susp_bg, align=WD_ALIGN_PARAGRAPH.CENTER, nowrap=True)
+            format_cell(r_cells[1], st_name, bold=is_suspended, font_size=9.0, bg_color=susp_bg, align=WD_ALIGN_PARAGRAPH.RIGHT, nowrap=True, pad_right=80)
 
             c_idx = 2
             for i, day_ar in enumerate(active_days_ordered):
@@ -1202,7 +1246,9 @@ def generate_standard_weekly_pdf(
                 row_admin[c_idx].width = Cm(0.1)
                 c_idx += 1
 
-    docx_path = os.path.abspath(f"temp_grilles_{os.getpid()}.docx")
+        _append_weekly_legal_note(doc, total_students_count)
+
+    docx_path = os.path.join(tempfile.gettempdir(), f"temp_grilles_{os.getpid()}.docx")
     doc.save(docx_path)
     convert_docx_to_pdf_safe(docx_path, output_pdf_path)
     if os.path.exists(docx_path):
@@ -1517,9 +1563,9 @@ def lookup_timetable_session(timetable_rows, class_name, teacher_name, date_str)
     return (best[3] or fallback_subj, _format_minutes_range(best[1], best[2]))
 def detect_is_female(gender_str, full_name):
     g = str(gender_str).strip().upper()
-    if g in ('F', 'FEMALE', 'أنثى', 'انثى', 'ف'):
+    if g in ('F', 'FEMALE', 'FEMININ', 'FÉMININ', 'أنثى', 'انثى', 'إناث', 'اناث', 'ف'):
         return True
-    if g in ('M', 'MALE', 'ذكر', 'ذ'):
+    if g in ('M', 'MALE', 'MASCULIN', 'ذكر', 'ذكور', 'ذ'):
         return False
     if 'بنت' in str(full_name):
         return True
@@ -1591,7 +1637,7 @@ def enrich_student(st, tuteurs_map):
 
     t_info = tuteurs_map.get(massar, {})
     parent_name = _pick_first_valid(st, t_info, ('parent_name', 'tuteur_name', 'nom_tuteur', 'اسم الولي'))
-    cin = _pick_first_valid(st, t_info, ('cin', 'tuteur_cin', 'cin_tuteur', 'رقم البطاقة'))
+    cin = _pick_first_valid(st, t_info, ('cin', 'tuteur_cin', 'cin_tuteur', 'ر.ب.و', 'ر.ب.ت.و', 'رقم البطاقة'))
     address = _pick_first_valid(st, t_info, ('address', 'adresse', 'tuteur_address', 'عنوان السكن', 'العنوان'))
     phone = extract_all_phones(st, t_info)
 
@@ -1708,7 +1754,7 @@ def render_disciplinary_report_html(students, teacher, date_str, city_name, scho
             f' ☐ الإحالة على المجلس التأديبي لاتخاذ القرار المناسب.<br>\n'
             f' ☐ أخرى: <span style="border-bottom: 1.5px dotted #555; display: inline-block; width: 85%; height: 14px;"></span>\n'
             f' </div>\n\n'
-            f' <table style="width: 100%; margin-top: 6px; margin-bottom: 1.2cm; font-weight: bold; text-align: center;">\n'
+            f' <table style="width: 100%; margin-top: 6px; margin-bottom: 2.0cm; font-weight: bold; text-align: center;">\n'
             f' <tr>\n'
             f' <td style="text-align: right; width: 65%;">\n'
             f' حرر في {city_name} بتاريخ : {d_display} {time_part}\n'
@@ -1860,7 +1906,7 @@ def render_collective_report_html(students, class_name, teacher, date_str, city_
         f' .students-table {{ width: 100%; border-collapse: collapse; font-size: {f_size}; margin-top: 2px; margin-bottom: 2px; }}\n'
         ' .students-table th, .students-table td { border: 1px solid #000; padding: 0 2px; text-align: center; vertical-align: middle; }\n'
         ' .students-table th { background-color: #e6e6e6; font-weight: bold; height: 20px; }\n'
-        ' .signatures-table { width: 100%; border-collapse: collapse; margin-top: 4px; margin-bottom: 1.2cm; font-weight: bold; font-size: 9.8pt; text-align: center; }\n'
+        ' .signatures-table { width: 100%; border-collapse: collapse; margin-top: 6px; margin-bottom: 2.2cm; font-weight: bold; font-size: 9.8pt; text-align: center; }\n'
         ' .signatures-table td { width: 50%; vertical-align: top; }\n'
         ' .absolute-footer { position: fixed; bottom: 0; left: 0; right: 0; width: 100%; background-color: #fff; }\n'
         ' </style></head><body>\n '
@@ -1913,7 +1959,7 @@ def render_student_list_sheet_html(students, custom_title, date_str, city_name, 
     header_html = render_standard_header_table(school_name, directorate, academy, max_h='75px', margin_bottom='4px')
     banner_title = custom_title if custom_title else 'لائحة التلاميذ'
     n = 0 if is_blank else len(students)
-    avail_px = 760
+    avail_px = 710
 
     if is_blank or n == 0:
         rows_count = 32
@@ -2013,7 +2059,7 @@ def render_student_list_sheet_html(students, custom_title, date_str, city_name, 
 
     return (
         '<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><style>\n'
-        ' @page { size: A4 portrait; margin: 4mm 7mm 1.2cm 7mm; }\n'
+        ' @page { size: A4 portrait; margin: 4mm 7mm 2.2cm 7mm; }\n'
         ' body { font-family: \'Times New Roman\', serif; direction: rtl; margin: 0; padding: 0; color: #000; }\n'
         ' .title-banner {\n'
         ' text-align: center; font-size: 14.5pt; font-weight: bold; background-color: #e5e7eb;\n'
@@ -2097,7 +2143,7 @@ def render_medical_check_html(students, notice_date, city_name, school_name, dir
         ' .info-table td { padding: 2px 8px; }\n'
         ' .thanks-line { font-size: 13pt; margin-bottom: 10px; margin-right: 40%; }\n'
         ' .sign-row-1 { font-size: 13pt; margin-bottom: 8px; margin-right: 40%; }\n'
-        ' .sign-row-2 { font-size: 13pt; margin-bottom: 50px; margin-right: 60%; }\n'
+        ' .sign-row-2 { font-size: 13pt; margin-bottom: 2.0cm; margin-right: 60%; }\n'
         ' .hospital-box { width: 100%; height: 165px; border-left: 1.5px solid #000; border-right: 1.5px solid #000; border-top: 1.5px solid #000; padding: 8px; }\n'
         ' .hospital-title { font-size: 12pt; }\n'
         ' </style></head><body>'
@@ -2115,7 +2161,7 @@ def render_dual_section_notice_html(action_type, students, notice_date, city_nam
     banner_title = 'إشعار بالغياب' if action_type == 'absence_notice' else 'إشعار بعدم الالتحاق'
 
     for st in items:
-        if is_blank or st is None:
+        if st is None:
             s_name = s_class = s_massar = parent_val = cin_val = addr_val = phone_val = equal_dots
             student_word = 'التلميذ(ة)'
             if action_type == 'absence_notice':
@@ -2126,10 +2172,13 @@ def render_dual_section_notice_html(action_type, students, notice_date, city_nam
             s_name = st['name'] or equal_dots
             s_class = st['class'] or equal_dots
             s_massar = st['massar'] or equal_dots
-            parent_val = st['parent_name'] or equal_dots
-            cin_val = st['cin'] or equal_dots
-            addr_val = st['address'] or equal_dots
-            phone_val = st['phone'] or equal_dots
+            if is_blank:
+                parent_val = cin_val = addr_val = phone_val = equal_dots
+            else:
+                parent_val = st['parent_name'] or equal_dots
+                cin_val = st['cin'] or equal_dots
+                addr_val = st['address'] or equal_dots
+                phone_val = st['phone'] or equal_dots
             is_f = st['is_female']
             student_word = 'التلميذة' if is_f else 'التلميذ'
             if action_type == 'absence_notice':
@@ -2199,7 +2248,7 @@ def render_dual_section_notice_html(action_type, students, notice_date, city_nam
         ' .body-paragraph { text-align: justify; font-size: 14pt; line-height: 1.45; margin-bottom: 8px; text-indent: 20px; }\n'
         ' .closing-line { text-align: left; font-size: 13pt; margin-bottom: 8px; }\n'
         ' .sign-section table { width: 100%; border-collapse: collapse; }\n'
-        ' .bottom-container { position: absolute; bottom: 1.2cm; left: 0; right: 0; width: 100%; }\n'
+        ' .bottom-container { position: absolute; bottom: 2.0cm; left: 0; right: 0; width: 100%; }\n'
         ' .double-divider { border-top: 2px solid #000; border-bottom: 2px solid #000; height: 3px; margin-bottom: 18pt; margin-top: 4px; }\n'
         ' .parent-declaration { font-size: 13pt; margin-bottom: 8px; text-align: right; }\n'
         ' .parent-fields-wrapper { width: 100%; position: relative; margin-bottom: 10px; font-size: 13pt; }\n'
@@ -2225,7 +2274,7 @@ def render_director_notice_html(action_type, students, notice_date, secondary_da
     banner_title = 'إشعار بالانقطاع' if action_type == 'interruption_notice' else 'إشعار بالتشطيب'
 
     for st in items:
-        if is_blank or st is None:
+        if st is None:
             s_name = s_level = s_class = s_massar = parent_val = phone_val = equal_dots
             child_word = 'ابنكم/ابنتكم ، التلميذ(ة)'
             if action_type == 'interruption_notice':
@@ -2237,8 +2286,11 @@ def render_director_notice_html(action_type, students, notice_date, secondary_da
             s_level = st['level'] or equal_dots
             s_class = st['class'] or equal_dots
             s_massar = st['massar'] or equal_dots
-            parent_val = st['parent_name'] or equal_dots
-            phone_val = st['phone'] or equal_dots
+            if is_blank:
+                parent_val = phone_val = equal_dots
+            else:
+                parent_val = st['parent_name'] or equal_dots
+                phone_val = st['phone'] or equal_dots
             is_f = st['is_female']
             child_word = 'ابنتكم ، التلميذة' if is_f else 'ابنكم ، التلميذ'
             sec_d = secondary_date if secondary_date else equal_dots
@@ -2301,7 +2353,7 @@ def render_director_notice_html(action_type, students, notice_date, secondary_da
         ' .body-paragraph-bottom { text-align: justify; font-size: 14pt; line-height: 1.8; margin-bottom: 35px; text-indent: 30px; }\n'
         ' .closing-line { text-align: right; margin-right: 45%; font-size: 14pt; margin-bottom: 40px; }\n'
         ' .sign-row-1 { font-size: 14pt; margin-bottom: 45px; }\n'
-        ' .sign-row-2 { font-size: 14pt; text-align: left; padding-left: 15%; margin-bottom: 1.2cm; }\n'
+        ' .sign-row-2 { font-size: 14pt; text-align: left; padding-left: 15%; margin-bottom: 2.2cm; }\n'
         ' </style></head><body>'
         f'{pages_html}'
         '</body></html>'
@@ -2456,7 +2508,7 @@ def render_secret_codes_slips_html(action_type, students):
 
 
 def render_zero_grade_report_html(students, selected_class, teacher, semester, notice_date, city_name, school_name, directorate, academy, school_year, timetable_rows, is_blank):
-    header_html = render_standard_header_table(school_name, directorate, academy, max_h='95px', margin_bottom='6px')
+    header_html = ''
     school_header_line = school_name if (not city_name or city_name in school_name) else f'{school_name} - {city_name}'
     items = [None] if (is_blank or not students) else students
     pages_html = ''
@@ -2532,7 +2584,7 @@ def render_zero_grade_report_html(students, selected_class, teacher, semester, n
         ' .dots-lines { margin-top: 8px; margin-bottom: 22px; }\n'
         ' .dot-row { border-bottom: 1.5px dotted #000; height: 22px; width: 100%; margin-bottom: 6px; }\n'
         ' .date-line { text-align: left; padding-left: 12%; font-size: 14pt; margin-bottom: 18px; }\n'
-        ' .signatures-table { width: 100%; border-collapse: collapse; font-size: 14pt; font-weight: bold; margin-bottom: 1.2cm; }\n'
+        ' .signatures-table { width: 100%; border-collapse: collapse; font-size: 14pt; font-weight: bold; margin-bottom: 2.2cm; }\n'
         ' </style></head><body>'
         f'{pages_html}'
         '</body></html>'
@@ -2629,44 +2681,44 @@ def render_support_minutes_html(data, school_name, directorate, academy, school_
             '.banner{display:inline-block;min-width:380px;text-align:center;font-size:16pt;font-weight:bold;background:#fbe5d6;border:1.5px solid #833c0c;border-radius:8px;padding:6px 24px;}'
             '.meta{width:100%;font-weight:bold;font-size:11pt;margin-bottom:6px;}'
             '.tbl{width:100%;border-collapse:collapse;font-size:9.5pt;} .tbl th,.tbl td{border:1px solid #000;} .tbl th{background:#f3f4f6;height:22px;}'
-            '.sigs{width:100%;margin-top:14px;padding-bottom:1.5cm;font-weight:bold;font-size:11.5pt;}'
+            '.sigs{width:100%;margin-top:14px;padding-bottom:2.0cm;font-weight:bold;font-size:11.5pt;}'
             '</style></head><body>' + pages_html + '</body></html>'
     )
 
 
 def render_attendance_list_html(data, school_name, directorate, academy, school_year):
-    """لائحة الحاضرون: عنوان قابل للتعديل، 3 أعمدة (الاسم الكامل | المهمة | التوقيع)، 20 صفاً حتى آخر الورقة"""
-    header_html = render_standard_header_table(school_name, directorate, academy, max_h='95px', margin_bottom='6px')
+    """لائحة الحاضرون: عنوان قابل للتعديل، 3 أعمدة (الاسم الكامل | المهمة فارغة دائماً | التوقيع)، 20 صفاً تمتد لآخر الورقة"""
+    header_html = render_standard_header_table(school_name, directorate, academy, max_h='88px', margin_bottom='4px')
     title = str(data.get('custom_list_title') or data.get('doc_title') or 'لائحة الحاضرون').strip()
     is_blank = bool(data.get('is_blank', False))
     attendees = [] if is_blank else (data.get('attendees') or data.get('students') or [])
 
     total_rows = max(20, len(attendees))
+    row_h_px = 36 if total_rows <= 20 else max(22, int(720 / total_rows))
     rows_html = ''
     for i in range(total_rows):
         if i < len(attendees):
             item = attendees[i]
             nm = str(item.get('full_name') or item.get('name') or '').strip()
-            role = str(item.get('role') or item.get('task') or item.get('class') or '').strip()
         else:
-            nm = role = ''
+            nm = ''
         bg = '#f9fafb' if i % 2 == 1 else '#ffffff'
         rows_html += (
-            f'<tr style="background:{bg};height:34px;">'
-            f'<td style="padding:2px 8px;font-weight:bold;">{nm}</td>'
-            f'<td style="padding:2px 8px;text-align:center;">{role}</td>'
-            f'<td></td>'
+            f'<tr style="background:{bg};height:{row_h_px}px;">'
+            f'<td style="padding:3px 10px;font-weight:bold;text-align:right;">{nm}</td>'
+            f'<td style="padding:3px 8px;"></td>'
+            f'<td style="padding:3px 8px;"></td>'
             f'</tr>'
         )
 
     return f'''<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><style>
-      @page {{ size: A4 portrait; margin: 1cm 1.2cm 1.8cm 1.2cm; }}
+      @page {{ size: A4 portrait; margin: 0.7cm 1.1cm 1.0cm 1.1cm; }}
       body {{ font-family: "Times New Roman", serif; direction: rtl; margin: 0; color: #000; }}
-      .title-box {{ text-align:center; font-size:17pt; font-weight:bold; background:#e5e7eb; border:1.5px solid #000; padding:6px; margin:8px 0 12px 0; }}
-      table.att {{ width:100%; border-collapse:collapse; font-size:12pt; }}
-      table.att th, table.att td {{ border:1.2px solid #000; }}
-      table.att th {{ background:#dbeafe; height:32px; font-weight:bold; }}
-      .sig {{ margin-top: 18px; text-align:left; font-weight:bold; font-size:12pt; padding-bottom: 1.5cm; }}
+      .title-box {{ text-align:center; font-size:16.5pt; font-weight:bold; background:#e5e7eb; border:1.5px solid #000; padding:6px; margin:6px 0 8px 0; }}
+      table.att {{ width:100%; border-collapse:collapse; font-size:12pt; table-layout:fixed; }}
+      table.att th, table.att td {{ border:1.2px solid #000; vertical-align:middle; }}
+      table.att th {{ background:#dbeafe; height:32px; font-weight:bold; text-align:center; }}
+      .sig {{ margin-top: 12px; margin-bottom: 2.0cm; text-align:left; font-weight:bold; font-size:12pt; padding-left: 16px; }}
     </style></head><body>
       {header_html}
       <div class="title-box">{title}</div>
@@ -2691,40 +2743,38 @@ def render_dropout_parent_consent_html(students, notice_date, city_name, school_
     pages_html = ''
     for st in items:
         if st is None:
-            s_name = s_massar = s_level = s_class = parent_val = cin_val = phone_val = dots
-            child_word = 'ابني/ابنتي'
-            verb_word = 'انقطع(ت)'
+                    s_name = s_massar = s_level = s_class = parent_val = cin_val = phone_val = dots
+                    student_word = 'التلميذ(ة)'
+                    child_word = 'ابني/ابنتي'
+                    verb_word = 'انقطع(ت)'
         else:
             s_name = st['name'] or dots
             s_massar = st['massar'] or dots
             s_level = st['level'] or dots
             s_class = st['class'] or dots
-            if is_blank:
-                parent_val = cin_val = phone_val = dots
-            else:
-                parent_val = st['parent_name'] or dots
-                cin_val = st['cin'] or dots
-                phone_val = st['phone'] or dots
-            if st['is_female']:
-                child_word = 'ابنتي'
-                verb_word = 'انقطعت'
-            else:
-                child_word = 'ابني'
-                verb_word = 'انقطع'
+        if is_blank:
+            parent_val = cin_val = phone_val = dots
+        else:
+            parent_val = st['parent_name'] or dots
+            cin_val = st['cin'] or dots
+            phone_val = st['phone'] or dots
+        if st['is_female']:
+            student_word = 'التلميذة'
+            child_word = 'ابنتي'
+            verb_word = 'انقطعت'
+        else:
+            student_word = 'التلميذ'
+            child_word = 'ابني'
+            verb_word = 'انقطع'
 
         pages_html += f'''
         <div class="page-wrap">
           {header_html}
-          <div style="text-align:center;font-weight:bold;font-size:13pt;margin:4px 0;">
-            الأكاديمية الجهوية للتربية والتكوين<br>
-            المديرية الإقليمية: {directorate}<br>
-            {school_name}
-          </div>
           <div class="title-banner">إقرار بالموافقة على الانقطاع عن الدراسة</div>
           <div class="body-txt">
             أنا الموقع(ة) أسفله السيد(ة): <b>{parent_val}</b><br>
             رقم بطاقة التعريف الوطنية: <b dir="ltr">{cin_val}</b><br>
-            بصفتي ولي أمر التلميذ(ة): <b>{s_name}</b><br>
+            بصفتي ولي أمر {student_word}: <b>{s_name}</b><br>
             رقم الهاتف المحمول: <b dir="ltr">{phone_val}</b>
           </div>
           <table class="info-tbl">
@@ -2791,7 +2841,7 @@ def render_hospital_transfer_html(students, notice_date, city_name, school_name,
           <div class="dot-line"></div><div class="dot-line"></div><div class="dot-line"></div>
           <p>صفة المرافق(ة) من المؤسسة: ........................................................................<br>
           إشعار ولي الأمر: &nbsp;&nbsp; ☐ تم الاتصال بالولي &nbsp;&nbsp;&nbsp; ☐ التحق الولي بالمستشفى</p>
-          <table style="width:100%;margin:18px 0;font-weight:bold;">
+          <table style="width:100%;margin-top:18px;margin-bottom:2.0cm;font-weight:bold;">
             <tr><td>توقيع المرافق(ة):</td><td style="text-align:center;">خاتم وتوقيع الحارس العام:</td><td style="text-align:left;">خاتم وتوقيع المدير:</td></tr>
           </table>
           <div class="hosp-box">إطار خاص بمصلحة المستعجلات / الطبيب المعالج (مآل الحالة):</div>
@@ -2824,7 +2874,7 @@ def render_ai_smart_report_html(data, notice_date, city_name, school_name, direc
         '.title-banner{text-align:center;font-size:16pt;font-weight:bold;background:#e5e7eb;border:1.5px solid #000;padding:6px;margin:10px 0 16px 0;}'
         '.recipient{font-weight:bold;font-size:14pt;margin-bottom:12px;}'
         '.body-box{text-align:justify;font-size:13.5pt;line-height:1.85;min-height:420px;}'
-        '.sign-box{margin-top:32px;display:flex;justify-content:space-between;font-weight:bold;font-size:13pt;}'
+        '.sign-box{margin-top:28px;margin-bottom:2.2cm;display:flex;justify-content:space-between;font-weight:bold;font-size:13pt;}'
         '</style></head><body>'
         f'{header_html}'
         f'<div class="meta-row"><span>{school_name}</span><span>الموسم الدراسي: <span dir="ltr">{school_year}</span></span></div>'
@@ -2946,21 +2996,32 @@ def _notes_remove_table_borders(table):
 
 
 def _notes_format_cell(cell, text, bold=False, font_size=9.5, bg_color=None, align=WD_ALIGN_PARAGRAPH.RIGHT, line_spacing=1.0):
-    cell.text = text
+    fixed_text = fix_word_bidi_text(text)
+    has_arabic = bool(re.search(r'[\u0600-\u06FF]', str(fixed_text or '')))
+    cell.text = fixed_text
     cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
     if bg_color:
+        tcPr = cell._tc.get_or_add_tcPr()
+        old_shd = tcPr.find(qn('w:shd'))
+        if old_shd is not None:
+            tcPr.remove(old_shd)
         shading = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{bg_color}"/>')
-        cell._tc.get_or_add_tcPr().append(shading)
+        tcPr.append(shading)
     for p in cell.paragraphs:
         p.alignment = align
         p.paragraph_format.space_before = Pt(0)
         p.paragraph_format.space_after = Pt(0)
         p.paragraph_format.line_spacing = line_spacing
+        if has_arabic:
+            p._p.get_or_add_pPr().append(parse_xml(f'<w:bidi {nsdecls("w")}/>'))
         for run in p.runs:
             run.font.name = 'Times New Roman'
             run.font.size = Pt(font_size)
             run.bold = bold
-            run._element.rPr.rFonts.set(qn('w:cs'), 'Times New Roman')
+            rPr = run._element.get_or_add_rPr()
+            rPr.rFonts.set(qn('w:cs'), 'Times New Roman')
+            if has_arabic:
+                rPr.append(OxmlElement('w:rtl'))
 
 
 def _notes_header_latin_reversed(cell, label, value):
@@ -2972,12 +3033,19 @@ def _notes_header_latin_reversed(cell, label, value):
     p.paragraph_format.space_after = Pt(0)
     p.paragraph_format.line_spacing = 1.0
     p._p.get_or_add_pPr().append(parse_xml(f'<w:bidi {nsdecls("w")}/>'))
-    full_text = f"\u200e{value} : {label}" if value else f"{label} :"
-    r = p.add_run(full_text)
-    r.font.name = 'Times New Roman'
-    r.font.size = Pt(9.5)
-    r.bold = True
-    r._element.rPr.rFonts.set(qn('w:cs'), 'Times New Roman')
+    r_lbl = p.add_run(f"{label} : ")
+    r_lbl.font.name = 'Times New Roman'
+    r_lbl.font.size = Pt(9.5)
+    r_lbl.bold = True
+    rPr_lbl = r_lbl._element.get_or_add_rPr()
+    rPr_lbl.rFonts.set(qn('w:cs'), 'Times New Roman')
+    rPr_lbl.append(OxmlElement('w:rtl'))
+    if value:
+        r_val = p.add_run(f"\u200e{value}\u200e")
+        r_val.font.name = 'Times New Roman'
+        r_val.font.size = Pt(9.5)
+        r_val.bold = True
+        r_val._element.get_or_add_rPr().rFonts.set(qn('w:cs'), 'Times New Roman')
 
 
 def _notes_header_arabic(cell, label, value):
@@ -2989,12 +3057,14 @@ def _notes_header_arabic(cell, label, value):
     p.paragraph_format.space_after = Pt(0)
     p.paragraph_format.line_spacing = 1.0
     p._p.get_or_add_pPr().append(parse_xml(f'<w:bidi {nsdecls("w")}/>'))
-    full_text = f"{label} : {value}" if value else f"{label} :"
+    full_text = f"{label} : {fix_word_bidi_text(value)}" if value else f"{label} :"
     r = p.add_run(full_text)
     r.font.name = 'Times New Roman'
     r.font.size = Pt(9.5)
     r.bold = True
-    r._element.rPr.rFonts.set(qn('w:cs'), 'Times New Roman')
+    rPr = r._element.get_or_add_rPr()
+    rPr.rFonts.set(qn('w:cs'), 'Times New Roman')
+    rPr.append(OxmlElement('w:rtl'))
 
 
 def _notes_header_teacher(cell, teacher_name):
@@ -3006,12 +3076,15 @@ def _notes_header_teacher(cell, teacher_name):
     p.paragraph_format.space_after = Pt(0)
     p.paragraph_format.line_spacing = 1.0
     p._p.get_or_add_pPr().append(parse_xml(f'<w:bidi {nsdecls("w")}/>'))
-    full_text = f"الأستاذ(\u200fة\u200f) : {teacher_name}\u200f" if teacher_name else "الأستاذ(\u200fة\u200f) :"
+    label_txt = "الأستاذ\u200f(\u200fة\u200f)\u200f :"
+    full_text = f"{label_txt} {teacher_name}" if teacher_name else label_txt
     r = p.add_run(full_text)
     r.font.name = 'Times New Roman'
     r.font.size = Pt(9.5)
     r.bold = True
-    r._element.rPr.rFonts.set(qn('w:cs'), 'Times New Roman')
+    rPr = r._element.get_or_add_rPr()
+    rPr.rFonts.set(qn('w:cs'), 'Times New Roman')
+    rPr.append(OxmlElement('w:rtl'))
 
 
 def generate_teacher_notes_docx_pdf(data):
@@ -3037,7 +3110,10 @@ def generate_teacher_notes_docx_pdf(data):
             session_clean = str(sh.get('semester') or 'الأولى').replace('الدورة', '').strip()
             year = str(sh.get('school_year') or get_current_school_year()).strip()
             has_activities = bool(sh.get('has_activities', False))
-            num_exams = max(1, min(6, int(sh.get('num_exams') or 4)))
+            try:
+                num_exams = max(1, min(6, int(float(sh.get('num_exams') or 4))))
+            except Exception:
+                num_exams = 4
             raw_students = sh.get('students') or []
 
             students_data = []
@@ -3074,7 +3150,7 @@ def generate_teacher_notes_docx_pdf(data):
                 font_size, padding_top_bottom, line_spacing, top_bottom_margin = 7.5, 1, 0.95, Cm(0.3)
 
             ret_col_width = Cm(0.95) if font_size >= 10.5 else (Cm(0.88) if font_size >= 9.5 else Cm(0.80))
-            tight_name_width = round(max(2.2, min(4.0, 0.3 + (max_name_len * font_size * 0.014))), 2)
+            tight_name_width = round(max(3.6, min(5.8, 0.7 + (max_name_len * font_size * 0.016))), 2)
             name_col_width = Cm(tight_name_width)
 
             if s_idx == 0:
@@ -3127,7 +3203,22 @@ def generate_teacher_notes_docx_pdf(data):
             table.alignment = WD_TABLE_ALIGNMENT.CENTER
             table.style = 'Table Grid'
             table.autofit = False
-            table._tbl.tblPr.append(parse_xml(f'<w:bidiVisual {nsdecls("w")}/>'))
+            tblPr = table._tbl.tblPr
+            tblPr.append(parse_xml(f'<w:bidiVisual {nsdecls("w")}/>'))
+            tblPr.append(parse_xml(f'<w:tblLayout {nsdecls("w")} w:type="fixed"/>'))
+            old_grid = table._tbl.find(qn('w:tblGrid'))
+            if old_grid is not None:
+                table._tbl.remove(old_grid)
+            tblGrid = OxmlElement('w:tblGrid')
+            total_twips = 0
+            for w in widths:
+                tw = max(400, int(round(w.cm * 566.929)))
+                total_twips += tw
+                gc = OxmlElement('w:gridCol')
+                gc.set(qn('w:w'), str(tw))
+                tblGrid.append(gc)
+            tblPr.addnext(tblGrid)
+            tblPr.append(parse_xml(f'<w:tblW {nsdecls("w")} w:w="{total_twips}" w:type="dxa"/>'))
 
             all_rows_cells = [r.cells for r in table.rows]
             for r_cells in all_rows_cells:
@@ -3173,39 +3264,37 @@ def generate_teacher_notes_docx_pdf(data):
                 # تلوين الصفوف بالتناوب (صف أبيض / صف رمادي فاتح)
                 row_bg = "F3F4F6" if index % 2 == 1 else "FFFFFF"
                 _notes_format_cell(r_cells[0], str(index + 1), font_size=font_size, bg_color=row_bg, align=WD_ALIGN_PARAGRAPH.CENTER, line_spacing=line_spacing)
-                set_cell_margins(r_cells[0], top=padding_top_bottom, bottom=padding_top_bottom, left=2, right=2)
+                set_cell_margins(r_cells[0], top=padding_top_bottom, bottom=padding_top_bottom, left=30, right=30)
                 _notes_format_cell(r_cells[1], st["name"], font_size=font_size, bg_color=row_bg, align=WD_ALIGN_PARAGRAPH.RIGHT, line_spacing=line_spacing)
-                set_cell_margins(r_cells[1], top=padding_top_bottom, bottom=padding_top_bottom, left=2, right=3)
+                set_cell_margins(r_cells[1], top=padding_top_bottom, bottom=padding_top_bottom, left=60, right=110)
                 c_i = 2
                 if has_activities:
                     for _ in range(6):
                         _notes_format_cell(r_cells[c_i], "", font_size=font_size, bg_color=row_bg, align=WD_ALIGN_PARAGRAPH.CENTER, line_spacing=line_spacing)
-                        set_cell_margins(r_cells[c_i], top=padding_top_bottom, bottom=padding_top_bottom, left=2, right=2)
+                        set_cell_margins(r_cells[c_i], top=padding_top_bottom, bottom=padding_top_bottom, left=25, right=25)
                         c_i += 1
                 for e_i in range(num_exams):
                     score_val = st["scores"][e_i] if e_i < len(st["scores"]) else ""
                     _notes_format_cell(r_cells[c_i], score_val, font_size=font_size, bold=True, bg_color=row_bg, align=WD_ALIGN_PARAGRAPH.CENTER, line_spacing=line_spacing)
-                    set_cell_margins(r_cells[c_i], top=padding_top_bottom, bottom=padding_top_bottom, left=2, right=2)
+                    set_cell_margins(r_cells[c_i], top=padding_top_bottom, bottom=padding_top_bottom, left=25, right=25)
                     c_i += 1
-                # عدم ملء معدل الدورة عند توفر الفرض الأول فقط
                 filled_scores = [x for x in st["scores"] if str(x).strip() != ""]
                 avg_display = st["avg"] if len(filled_scores) > 1 else ""
                 _notes_format_cell(r_cells[avg_col], avg_display, font_size=font_size, bold=True, bg_color=row_bg, align=WD_ALIGN_PARAGRAPH.CENTER, line_spacing=line_spacing)
-                set_cell_margins(r_cells[avg_col], top=padding_top_bottom, bottom=padding_top_bottom, left=2, right=2)
+                set_cell_margins(r_cells[avg_col], top=padding_top_bottom, bottom=padding_top_bottom, left=25, right=25)
                 _notes_format_cell(r_cells[notes_col], "", font_size=font_size, bg_color=row_bg, align=WD_ALIGN_PARAGRAPH.CENTER, line_spacing=line_spacing)
-                set_cell_margins(r_cells[notes_col], top=padding_top_bottom, bottom=padding_top_bottom, left=2, right=2)
+                set_cell_margins(r_cells[notes_col], top=padding_top_bottom, bottom=padding_top_bottom, left=40, right=60)
 
-            # تذييل التوقيعات (أقصى اليمين اسم وتوقيع الأستاذ(ة) وأقصى اليسار خاتم وتوقيع الحارس العام)
             sig_table = doc.add_table(rows=1, cols=2)
             sig_table.alignment = WD_TABLE_ALIGNMENT.CENTER
             _notes_remove_table_borders(sig_table)
             sig_table._tbl.tblPr.append(parse_xml(f'<w:bidiVisual {nsdecls("w")}/>'))
             _notes_format_cell(sig_table.cell(0, 0), "اسم وتوقيع الأستاذ(ة):", bold=True, font_size=10.5, align=WD_ALIGN_PARAGRAPH.RIGHT, line_spacing=1.2)
             _notes_format_cell(sig_table.cell(0, 1), "خاتم وتوقيع الحارس العام:", bold=True, font_size=10.5, align=WD_ALIGN_PARAGRAPH.LEFT, line_spacing=1.2)
-            set_cell_margins(sig_table.cell(0, 0), top=120, bottom=260, left=80, right=80)
-            set_cell_margins(sig_table.cell(0, 1), top=120, bottom=260, left=80, right=80)
+            set_cell_margins(sig_table.cell(0, 0), top=120, bottom=1134, left=80, right=80)
+            set_cell_margins(sig_table.cell(0, 1), top=120, bottom=1134, left=80, right=80)
 
-        docx_path = os.path.abspath(f"temp_notes_{os.getpid()}.docx")
+        docx_path = os.path.join(tempfile.gettempdir(), f"temp_notes_{os.getpid()}.docx")
         doc.save(docx_path)
         convert_docx_to_pdf_safe(docx_path, output_pdf_path)
         if os.path.exists(docx_path):
