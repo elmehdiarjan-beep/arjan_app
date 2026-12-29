@@ -48,3 +48,7 @@ app.*.map.json
 serviceAccountKey.json
 *.docx
 *.pdf
+
+assets/bin/build/
+assets/bin/dist/
+assets/bin/*.spec
