@@ -5,7 +5,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 class UpdateCheckerService {
-  static const String currentVersion = '2.0.4';
+  static const String currentVersion = '2.0.5';
 
   static Future<void> checkForUpdate(BuildContext context) async {
     try {

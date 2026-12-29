@@ -787,7 +787,7 @@ class ScalableSchoolCloudService {
 class GitHubInAppUpdater {
   static const String repoOwner = 'elmehdiarjan-beep';
   static const String repoName = 'arjan_app';
-  static const String currentVersion = '2.0.4'; // رقم النسخة الحالية
+  static const String currentVersion = '2.0.5'; // رقم النسخة الحالية
 
   static Future<void> checkAndInstallUpdate(BuildContext context, {bool silentIfLatest = false}) async {
     try {
