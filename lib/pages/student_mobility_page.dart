@@ -431,7 +431,9 @@ class _StudentMobilityPageState extends State<StudentMobilityPage>
           ),
         ),
         body: Container(
-          color: const Color(0xFF111827),
+          color: Theme.of(context).brightness == Brightness.light
+              ? const Color(0xFFF3F4F6)
+              : const Color(0xFF111827),
           child: TabBarView(
             controller: _tabCtrl,
             children: [
@@ -690,48 +692,72 @@ class _StudentMobilityPageState extends State<StudentMobilityPage>
     return ListView(
       padding: const EdgeInsets.all(14),
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: DropdownButtonFormField<String>(
-                initialValue: activeSchool.isNotEmpty ? activeSchool : null,
-                isExpanded: true,
-                dropdownColor: const Color(0xFF1F2937),
-                style: const TextStyle(color: Colors.white, fontSize: 12),
-                decoration: InputDecoration(
-                  labelText: isRequest ? 'المؤسسة الأصلية' : 'مؤسسة الاستقبال',
-                  border: const OutlineInputBorder(),
-                  isDense: true,
+        Container(
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: const Color(0xFF1F2937),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: DropdownButtonFormField<String>(
+                  initialValue: activeSchool.isNotEmpty ? activeSchool : null,
+                  isExpanded: true,
+                  dropdownColor: const Color(0xFF1F2937),
+                  style: const TextStyle(color: Colors.white, fontSize: 12),
+                  decoration: InputDecoration(
+                    labelText: isRequest ? 'المؤسسة الأصلية' : 'مؤسسة الاستقبال',
+                    labelStyle: const TextStyle(color: Color(0xFFFDE047), fontSize: 11),
+                    filled: true,
+                    fillColor: const Color(0xFF111827),
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  items: schools.map((s) => DropdownMenuItem(value: s, child: Text(s, overflow: TextOverflow.ellipsis))).toList(),
+                  onChanged: (v) => setState(() {
+                    if (isRequest) {
+                      _selectedReqSchool = v ?? '';
+                    } else {
+                      _selectedSendSchool = v ?? '';
+                    }
+                  }),
                 ),
-                items: schools.map((s) => DropdownMenuItem(value: s, child: Text(s, overflow: TextOverflow.ellipsis))).toList(),
-                onChanged: (v) => setState(() {
-                  if (isRequest) {
-                    _selectedReqSchool = v ?? '';
-                  } else {
-                    _selectedSendSchool = v ?? '';
-                  }
-                }),
               ),
-            ),
-            const SizedBox(width: 8),
-            SizedBox(
-              width: 140,
-              child: TextField(
-                controller: _refNumCtrl,
-                style: const TextStyle(color: Colors.white, fontSize: 12),
-                decoration: const InputDecoration(labelText: 'رقم الإرسال', border: OutlineInputBorder(), isDense: true),
+              const SizedBox(width: 8),
+              SizedBox(
+                width: 140,
+                child: TextField(
+                  controller: _refNumCtrl,
+                  style: const TextStyle(color: Colors.white, fontSize: 12),
+                  decoration: const InputDecoration(
+                    labelText: 'رقم الإرسال',
+                    labelStyle: TextStyle(color: Color(0xFFFDE047), fontSize: 11),
+                    filled: true,
+                    fillColor: Color(0xFF111827),
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
               ),
-            ),
-            const SizedBox(width: 8),
-            SizedBox(
-              width: 130,
-              child: TextField(
-                controller: _reqDateCtrl,
-                style: const TextStyle(color: Colors.white, fontSize: 12),
-                decoration: const InputDecoration(labelText: 'التاريخ', border: OutlineInputBorder(), isDense: true),
+              const SizedBox(width: 8),
+              SizedBox(
+                width: 130,
+                child: TextField(
+                  controller: _reqDateCtrl,
+                  style: const TextStyle(color: Colors.white, fontSize: 12),
+                  decoration: const InputDecoration(
+                    labelText: 'التاريخ',
+                    labelStyle: TextStyle(color: Color(0xFFFDE047), fontSize: 11),
+                    filled: true,
+                    fillColor: Color(0xFF111827),
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
         const SizedBox(height: 12),
         Wrap(

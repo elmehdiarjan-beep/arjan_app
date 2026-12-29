@@ -2,7 +2,7 @@ name: arjan_app
 description: "نظام أرجان الذكي للتدبير المدرسي والأتمتة"
 publish_to: 'none'
 
-version: 2.0.0+15
+version: 2.0.3+17
 
 environment:
   sdk: '>=3.0.0 <4.0.0'

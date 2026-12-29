@@ -5,10 +5,16 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 class UpdateCheckerService {
+  static const String currentVersion = '2.0.3';
+
   static Future<void> checkForUpdate(BuildContext context) async {
     try {
       final packageInfo = await PackageInfo.fromPlatform();
-      final currentVersion = packageInfo.version;
+      final installedVersion = packageInfo.version.split('+').first.trim();
+      final effectiveVersion =
+      installedVersion.isEmpty || _isNewerVersion(currentVersion, installedVersion)
+          ? currentVersion
+          : installedVersion;
 
       final doc = await FirebaseFirestore.instance
           .collection('app_config')
@@ -18,13 +24,13 @@ class UpdateCheckerService {
       if (!doc.exists || doc.data() == null) return;
       final data = doc.data()!;
 
-      final latestVersion = (data['latest_version'] ?? currentVersion).toString();
+      final latestVersion = (data['latest_version'] ?? effectiveVersion).toString();
       final minRequiredVersion = (data['min_required_version'] ?? '1.0.0').toString();
       final notes = (data['release_notes'] ?? 'يتوفر تحديث جديد للتطبيق.').toString();
 
-      if (!_isNewerVersion(latestVersion, currentVersion)) return;
+      if (!_isNewerVersion(latestVersion, effectiveVersion)) return;
 
-      final isMandatory = _isNewerVersion(minRequiredVersion, currentVersion);
+      final isMandatory = _isNewerVersion(minRequiredVersion, effectiveVersion);
 
       String downloadUrl = '';
       if (Platform.isAndroid) {

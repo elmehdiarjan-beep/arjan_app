@@ -419,8 +419,14 @@ class _StatisticsPortalPageState extends State<StatisticsPortalPage>
           ),
         ),
         body: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
+          decoration: BoxDecoration(
+            gradient: Theme.of(context).brightness == Brightness.light
+                ? const LinearGradient(
+              colors: [Color(0xFFE0F2FE), Color(0xFFF3F4F6)],
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+            )
+                : const LinearGradient(
               colors: [Color(0xFF0F172A), Color(0xFF111827)],
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
@@ -773,10 +779,16 @@ class _StatisticsPortalPageState extends State<StatisticsPortalPage>
 
   Widget _buildAtRiskTab(_StatsSnapshot st) {
     if (st.atRiskStudents.isEmpty) {
-      return const Center(
+      return Center(
         child: Text(
           '✅ لا يوجد تلاميذ مهددون بالانقطاع حالياً حسب المعايير المسجلة.',
-          style: TextStyle(color: Color(0xFF34D399), fontSize: 13),
+          style: TextStyle(
+            color: Theme.of(context).brightness == Brightness.light
+                ? const Color(0xFF047857)
+                : const Color(0xFF34D399),
+            fontSize: 13,
+            fontWeight: FontWeight.bold,
+          ),
         ),
       );
     }

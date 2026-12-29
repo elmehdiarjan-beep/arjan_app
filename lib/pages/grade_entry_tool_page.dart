@@ -306,47 +306,56 @@ class _GradeEntryToolPageState extends State<GradeEntryToolPage> {
           ],
         ),
         body: Container(
-          color: const Color(0xFF111827),
+          color: Theme.of(context).brightness == Brightness.light
+              ? const Color(0xFFF3F4F6)
+              : const Color(0xFF111827),
           padding: const EdgeInsets.all(12),
           child: Column(
             children: [
-              // شريط التحكم العلوي (السلم + الفرض)
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      _students.isEmpty
-                          ? 'اضغط زر الاستيراد بالأعلى لتحميل ملف مسار'
-                          : '$_className | $_subject ($filledCount / ${_students.length})',
-                      style: const TextStyle(color: Color(0xFFFDE047), fontWeight: FontWeight.bold, fontSize: 12.5),
-                      overflow: TextOverflow.ellipsis,
+              // شريط التحكم العلوي (السلم + الفرض) داخل حاوية واضحة في الوضعين
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF1F2937),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _students.isEmpty
+                            ? 'اضغط زر الاستيراد بالأعلى لتحميل ملف مسار'
+                            : '$_className | $_subject ($filledCount / ${_students.length})',
+                        style: const TextStyle(color: Color(0xFFFDE047), fontWeight: FontWeight.bold, fontSize: 12.5),
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
-                  ),
-                  DropdownButton<int>(
-                    value: _selectedExamIndex,
-                    dropdownColor: const Color(0xFF1F2937),
-                    style: const TextStyle(color: Colors.white, fontSize: 12),
-                    items: const [
-                      DropdownMenuItem(value: 0, child: Text('الفرض 1')),
-                      DropdownMenuItem(value: 1, child: Text('الفرض 2')),
-                    ],
-                    onChanged: (v) => setState(() {
-                      _selectedExamIndex = v ?? 0;
-                      _syncControllerFromSelected();
-                    }),
-                  ),
-                  const SizedBox(width: 8),
-                  DropdownButton<double>(
-                    value: _maxScale,
-                    dropdownColor: const Color(0xFF1F2937),
-                    style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 12),
-                    items: const [
-                      DropdownMenuItem(value: 10.0, child: Text('سلم /10')),
-                      DropdownMenuItem(value: 20.0, child: Text('سلم /20')),
-                    ],
-                    onChanged: (v) => setState(() => _maxScale = v ?? 20.0),
-                  ),
-                ],
+                    DropdownButton<int>(
+                      value: _selectedExamIndex,
+                      dropdownColor: const Color(0xFF1F2937),
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
+                      items: const [
+                        DropdownMenuItem(value: 0, child: Text('الفرض 1')),
+                        DropdownMenuItem(value: 1, child: Text('الفرض 2')),
+                      ],
+                      onChanged: (v) => setState(() {
+                        _selectedExamIndex = v ?? 0;
+                        _syncControllerFromSelected();
+                      }),
+                    ),
+                    const SizedBox(width: 8),
+                    DropdownButton<double>(
+                      value: _maxScale,
+                      dropdownColor: const Color(0xFF1F2937),
+                      style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 12),
+                      items: const [
+                        DropdownMenuItem(value: 10.0, child: Text('سلم /10')),
+                        DropdownMenuItem(value: 20.0, child: Text('سلم /20')),
+                      ],
+                      onChanged: (v) => setState(() => _maxScale = v ?? 20.0),
+                    ),
+                  ],
+                ),
               ),
               if (current != null) ...[
                 const SizedBox(height: 8),

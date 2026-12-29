@@ -38,6 +38,30 @@ import 'services/teacher_leave_service.dart';
 class DocumentPrewarmService {
   static bool _isPrewarming = false;
   static String _lastPrewarmedHash = '';
+  static const String _prefAutoPrewarmKey = 'arjan_auto_prewarm_enabled_v1';
+  static const String _prefBootRegisteredKey = 'arjan_win_startup_registered_v1';
+
+  static Future<bool> isAutoPrewarmEnabled() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getBool(_prefAutoPrewarmKey) ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  static Future<void> setAutoPrewarmEnabled(bool enable) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_prefAutoPrewarmKey, enable);
+      if (!kIsWeb && Platform.isWindows) {
+        await setWindowsStartupPrewarm(enable);
+      }
+      if (enable) {
+        schedulePrewarm(force: true);
+      }
+    } catch (_) {}
+  }
 
   static Future<String> computeCurrentDataHash() async {
     final prefs = await SharedPreferences.getInstance();
@@ -72,13 +96,59 @@ class DocumentPrewarmService {
     unawaited(_runPrewarm(force: force));
   }
 
+  static Future<void> _ensureCacheJsonExistsForWindows() async {
+    if (kIsWeb || !Platform.isWindows) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final Map<String, String> logoPrefs = {};
+      for (final key in prefs.getKeys()) {
+        if (key.toLowerCase().contains('logo')) {
+          final val = prefs.getString(key);
+          if (val != null && val.isNotEmpty) logoPrefs[key] = val;
+        }
+      }
+      final now = DateTime.now();
+      final schoolYear = now.month >= 9 ? '${now.year}/${now.year + 1}' : '${now.year - 1}/${now.year}';
+      final cachePath = '${Directory.systemTemp.path}\\arjan_school_db_cache.json';
+      await File(cachePath).writeAsString(
+        jsonEncode({
+          'students': globalStudentsData,
+          'tuteurs': globalTuteursDb,
+          'teachers': globalProfsRows,
+          'timetable': globalTimetableRows,
+          'school_name': prefs.getString('saved_school_name') ?? prefs.getString('school_name') ?? '',
+          'directorate': (prefs.getString('saved_region_info') ?? prefs.getString('school_region') ?? '')
+              .replaceAll('إقليم:', '')
+              .replaceAll('إقليم :', '')
+              .trim(),
+          'academy': prefs.getString('saved_academy') ?? prefs.getString('academy') ?? '',
+          'school_year': schoolYear,
+          'logo_prefs': logoPrefs,
+        }),
+        encoding: utf8,
+      );
+    } catch (_) {}
+  }
+
   static Future<void> _runPrewarm({bool force = false}) async {
     if (_isPrewarming) return;
     _isPrewarming = true;
     try {
+      final enabled = await isAutoPrewarmEnabled();
+      if (!enabled && !force) return;
+
       await TimetableFontService.getPdfFonts();
       await TimetableHelper.loadSchoolHeaderData();
-      if (globalStudentsData.isEmpty) return;
+
+      if (!kIsWeb && Platform.isWindows) {
+        final prefs = await SharedPreferences.getInstance();
+        if (!(prefs.getBool(_prefBootRegisteredKey) ?? false)) {
+          await setWindowsStartupPrewarm(true);
+          await prefs.setBool(_prefBootRegisteredKey, true);
+        }
+        await _ensureCacheJsonExistsForWindows();
+      }
+
       final hash = await computeCurrentDataHash();
       if (!force && hash == _lastPrewarmedHash) return;
 
@@ -108,27 +178,35 @@ class DocumentPrewarmService {
         );
       } else if (!kIsWeb) {
         for (final t in [
-          'blank_admission_permit', 'medical_check', 'absence_notice',
-          'non_attendance_notice', 'interruption_notice', 'strikeoff_notice',
-          'ponctuality_notice', 'good_behavior_notice', 'disciplinary_report',
-          'collective_educational_report', 'zero_grade_report', 'hospital_transfer_report',
+          'blank_admission_permit',
+          'medical_check',
+          'absence_notice',
+          'non_attendance_notice',
+          'interruption_notice',
+          'strikeoff_notice',
+          'ponctuality_notice',
+          'good_behavior_notice',
+          'disciplinary_report',
+          'collective_educational_report',
+          'zero_grade_report',
+          'hospital_transfer_report',
         ]) {
           final out = '${dir.path}${Platform.pathSeparator}blank_$t.pdf';
-          if (!await File(out).exists()) {
+          if (force || !await File(out).exists()) {
             await WeeklyAbsenceBridgeService._generateMobileDartPdf(
               actionType: t,
               docTitle: t,
               outputPdfPath: out,
               extraData: {'is_blank': true},
             );
-            await Future.delayed(const Duration(milliseconds: 50));
+            await Future.delayed(const Duration(milliseconds: 120));
           }
         }
         if (allClasses.isNotEmpty) {
           for (final mon in [thisMon, nextMon]) {
             final monStr = DateFormat('yyyy-MM-dd').format(mon);
             final outStd = '${dir.path}${Platform.pathSeparator}weekly_standard_$monStr.pdf';
-            if (!await File(outStd).exists()) {
+            if (force || !await File(outStd).exists()) {
               await WeeklyAbsenceBridgeService._generateMobileDartPdf(
                 actionType: 'weekly_absence_sheet',
                 docTitle: 'weekly_standard',
@@ -141,7 +219,25 @@ class DocumentPrewarmService {
                   'timetable': const [],
                 },
               );
-              await Future.delayed(const Duration(milliseconds: 50));
+              await Future.delayed(const Duration(milliseconds: 120));
+            }
+            if (globalTimetableRows.isNotEmpty) {
+              final outCus = '${dir.path}${Platform.pathSeparator}weekly_custom_$monStr.pdf';
+              if (force || !await File(outCus).exists()) {
+                await WeeklyAbsenceBridgeService._generateMobileDartPdf(
+                  actionType: 'weekly_absence_sheet',
+                  docTitle: 'weekly_custom',
+                  outputPdfPath: outCus,
+                  extraData: {
+                    'template_type': 'custom',
+                    'start_date': monStr,
+                    'selected_classes': allClasses,
+                    'students': globalStudentsData,
+                    'timetable': globalTimetableRows,
+                  },
+                );
+                await Future.delayed(const Duration(milliseconds: 120));
+              }
             }
           }
         }
@@ -688,11 +784,10 @@ class ScalableSchoolCloudService {
 
 
 
-
 class GitHubInAppUpdater {
   static const String repoOwner = 'elmehdiarjan-beep';
   static const String repoName = 'arjan_app';
-  static const String currentVersion = '2.0.0'; // رقم النسخة الحالية
+  static const String currentVersion = '2.0.3'; // رقم النسخة الحالية
 
   static Future<void> checkAndInstallUpdate(BuildContext context, {bool silentIfLatest = false}) async {
     try {
@@ -907,19 +1002,299 @@ bool _areSubjectsMatching(String s1, String s2) {
   return getStandardKey(a) == getStandardKey(b);
 }
 
-Future<void> _launchContactAction(String phone, String action) async {
-  if (phone.isEmpty) return;
-  String cleanPhone = phone.replaceAll(RegExp(r'\D'), '');
-  Uri? uri;
-  if (action == 'call') uri = Uri(scheme: 'tel', path: cleanPhone);
-  if (action == 'sms') uri = Uri(scheme: 'sms', path: cleanPhone);
+String _normalizeAdminPhone(String raw) {
+  String cleaned = raw.trim().replaceAll(RegExp(r'\.0+$'), '').replaceAll(RegExp(r'[^\d+]'), '');
+  if (cleaned.startsWith('00212')) {
+    cleaned = '0${cleaned.substring(5)}';
+  } else if (cleaned.startsWith('+212')) {
+    cleaned = '0${cleaned.substring(4)}';
+  } else if (cleaned.startsWith('212') && cleaned.length >= 12) {
+    cleaned = '0${cleaned.substring(3)}';
+  } else if (cleaned.length == 9 && !cleaned.startsWith('0')) {
+    cleaned = '0$cleaned';
+  }
+  return cleaned;
+}
+
+/// توحيد وتنظيف الرقم المغربي إلى الصيغة الدولية للواتساب (2126... / 2127... / 2125...)
+String normalizeMoroccanPhone(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty ||
+      trimmed == 'غير متوفر' ||
+      trimmed.toLowerCase() == 'null' ||
+      trimmed.toLowerCase() == 'nan') {
+    return '';
+  }
+
+  final firstPart = trimmed
+      .split(RegExp(r'[/\\|,;،\n]+'))
+      .map((p) => p.trim())
+      .firstWhere((p) => p.isNotEmpty, orElse: () => '');
+
+  String digits = firstPart
+      .replaceAll(RegExp(r'\.0+$'), '')
+      .replaceAll(RegExp(r'\D'), '');
+  if (digits.isEmpty) return '';
+
+  if (digits.startsWith('00212')) {
+    digits = digits.substring(2);
+  }
+  if (digits.startsWith('2120') && digits.length >= 13) {
+    digits = '212${digits.substring(4)}';
+  } else if (digits.length > 13) {
+    final match = RegExp(r'^(?:00212|212|0)?([567]\d{8})').firstMatch(digits);
+    if (match != null) {
+      return '212${match.group(1)}';
+    }
+  } else if (digits.length == 10 && digits.startsWith('0')) {
+    digits = '212${digits.substring(1)}';
+  } else if (digits.length == 9 && RegExp(r'^[567]').hasMatch(digits)) {
+    digits = '212$digits';
+  }
+  return digits;
+}
+
+/// تحويل الرقم إلى الصيغة المحلية المغربية (06... / 07... / 05...) للاتصال و SMS والنسخ
+String toLocalMoroccanPhone(String raw) {
+  final wa = normalizeMoroccanPhone(raw);
+  if (wa.startsWith('212') && wa.length == 12) {
+    return '0${wa.substring(3)}';
+  }
+  return wa;
+}
+
+/// ويدجت موحد لعرض أرقام الهواتف:
+/// - الضغط الفوري: فتح الاتصال المباشر (tel:)
+/// - الضغط المطول: نسخ الرقم المنظف للحافظة مع SnackBar
+/// - على الحاسوب (Windows): يستعمل SelectableText لتبقى إمكانية التحديد والنسخ بالفأرة متاحة
+class SmartPhoneText extends StatelessWidget {
+  final String phone;
+  final TextStyle? style;
+  final String? copyLabel;
+  final VoidCallback? onCallTriggered;
+  final TextAlign? textAlign;
+  final int? maxLines;
+
+  const SmartPhoneText({
+    super.key,
+    required this.phone,
+    this.style,
+    this.copyLabel,
+    this.onCallTriggered,
+    this.textAlign,
+    this.maxLines = 1,
+  });
+
+  String get _localDialPhone => toLocalMoroccanPhone(phone);
+  bool get _isValid => normalizeMoroccanPhone(phone).length >= 9;
+
+  Future<void> _dialPhone(BuildContext context) async {
+    final dialNum = _localDialPhone;
+    if (dialNum.length < 9) return;
+    final uri = Uri(scheme: 'tel', path: dialNum);
+    try {
+      final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (launched) {
+        onCallTriggered?.call();
+      } else if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('⚠️ تعذر فتح تطبيق الاتصال للرقم: $dialNum'),
+            backgroundColor: Colors.orange,
+          ),
+        );
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('❌ تعذر إجراء الاتصال: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _copyPhone(BuildContext context) async {
+    final cleanNum = _localDialPhone;
+    if (cleanNum.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: cleanNum));
+    HapticFeedback.lightImpact();
+    if (context.mounted) {
+      final lbl = (copyLabel != null && copyLabel!.trim().isNotEmpty)
+          ? copyLabel!.trim()
+          : 'رقم الهاتف';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('📋 تم نسخ $lbl: $cleanNum'),
+          backgroundColor: const Color(0xFF15803D),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final rawDisplay = phone.trim().isEmpty ? 'غير متوفر' : phone.trim();
+    if (!_isValid) {
+      return Text(
+        rawDisplay,
+        textAlign: textAlign,
+        maxLines: maxLines,
+        style: (style ?? const TextStyle(fontSize: 12)).copyWith(
+          color: Colors.grey,
+        ),
+      );
+    }
+
+    final effectiveStyle = style ??
+        const TextStyle(
+          color: Color(0xFF38BDF8),
+          fontWeight: FontWeight.bold,
+          fontSize: 12,
+        );
+
+    final bool isDesktop =
+        !kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
+
+    if (isDesktop) {
+      return Tooltip(
+        message: 'نقر: اتصال | ضغط مطول أو تحديد بالفأرة: نسخ',
+        child: GestureDetector(
+          onLongPress: () => _copyPhone(context),
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: SelectableText(
+              rawDisplay,
+              textAlign: textAlign,
+              maxLines: maxLines,
+              style: effectiveStyle,
+              onTap: () => _dialPhone(context),
+            ),
+          ),
+        ),
+      );
+    }
+
+    // على Android/iOS: استخدام InkWell لتفادي تعارض SelectableText مع onLongPress
+    return InkWell(
+      onTap: () => _dialPhone(context),
+      onLongPress: () => _copyPhone(context),
+      borderRadius: BorderRadius.circular(4),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 1, horizontal: 2),
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: Text(
+            rawDisplay,
+            textAlign: textAlign,
+            maxLines: maxLines,
+            style: effectiveStyle,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+Future<void> _launchContactAction(
+    String phone,
+    String action, {
+      BuildContext? context,
+      String messageBody = '',
+    }) async {
+  final String cleanLocal = _normalizeAdminPhone(phone);
+  if (cleanLocal.isEmpty) {
+    if (context != null && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('⚠️ رقم الهاتف غير متوفر أو غير صالح')),
+      );
+    }
+    return;
+  }
+
+  if (action == 'copy') {
+    await Clipboard.setData(ClipboardData(text: cleanLocal));
+    if (context != null && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('📋 تم نسخ الرقم: $cleanLocal'),
+          backgroundColor: const Color(0xFF15803D),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+    return;
+  }
+
+  if (action == 'call') {
+    final Uri uri = Uri(scheme: 'tel', path: cleanLocal);
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      await Clipboard.setData(ClipboardData(text: cleanLocal));
+      if (context != null && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('📋 تم نسخ الرقم للاتصال: $cleanLocal')),
+        );
+      }
+    }
+    return;
+  }
+
   if (action == 'whatsapp') {
-    if (cleanPhone.startsWith('0')) cleanPhone = '+212${cleanPhone.substring(1)}';
-    uri = Uri.parse('https://wa.me/$cleanPhone');
+    String waDigits = cleanLocal.replaceAll(RegExp(r'\D'), '');
+    if (waDigits.startsWith('0')) waDigits = '212${waDigits.substring(1)}';
+    final String query = messageBody.isNotEmpty ? '?text=${Uri.encodeComponent(messageBody)}' : '';
+    final Uri waUri = Uri.parse('https://wa.me/$waDigits$query');
+    final Uri waAppUri = Uri.parse('whatsapp://send?phone=$waDigits${messageBody.isNotEmpty ? '&text=${Uri.encodeComponent(messageBody)}' : ''}');
+    try {
+      bool ok = await launchUrl(waUri, mode: LaunchMode.externalApplication);
+      if (!ok) {
+        ok = await launchUrl(waAppUri, mode: LaunchMode.externalApplication);
+      }
+      if (!ok) {
+        await launchUrl(waUri, mode: LaunchMode.platformDefault);
+      }
+    } catch (_) {
+      try {
+        await launchUrl(waAppUri, mode: LaunchMode.externalApplication);
+      } catch (_) {}
+    }
+    return;
   }
-  if (uri != null && await canLaunchUrl(uri)) {
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
+
+  if (action == 'sms') {
+    final Uri smsUri = messageBody.isNotEmpty
+        ? Uri(scheme: 'sms', path: cleanLocal, queryParameters: <String, String>{'body': messageBody})
+        : Uri(scheme: 'sms', path: cleanLocal);
+    try {
+      final bool ok = await launchUrl(smsUri, mode: LaunchMode.externalApplication);
+      if (ok) return;
+    } catch (_) {}
+    if (!kIsWeb && Platform.isWindows) {
+      await Clipboard.setData(ClipboardData(
+        text: messageBody.isNotEmpty ? 'الرقم: $cleanLocal\n\n$messageBody' : cleanLocal,
+      ));
+      if (context != null && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('📋 لا يوجد تطبيق SMS افتراضي على الحاسوب — تم نسخ الرقم/الرسالة للحافظة!'),
+            backgroundColor: Colors.orange,
+          ),
+        );
+      }
+    }
   }
+}
+
+void _syncGlobalAdminPhonesFromMap(Map<String, String> contacts) {
+  globalDirecteurPhone = contacts['admin_dir'] ?? '';
+  globalNatirPhone = contacts['admin_nazir'] ?? '';
+  globalGardien1Phone = contacts['admin_ext_1'] ?? '';
+  globalGardien2Phone = contacts['admin_ext_2'] ?? '';
 }
 
 Future<void> showAdministrationContactsDialog(BuildContext context) async {
@@ -940,16 +1315,21 @@ Future<void> showAdministrationContactsDialog(BuildContext context) async {
         settingsDoc = await schoolRef
             .collection('settings')
             .doc('admin_contacts')
-            .get(const GetOptions(source: Source.serverAndCache));
+            .get(const GetOptions(source: Source.serverAndCache))
+            .timeout(const Duration(seconds: 4));
       } catch (_) {
-        settingsDoc = await schoolRef.collection('settings').doc('admin_contacts').get();
+        settingsDoc = await schoolRef
+            .collection('settings')
+            .doc('admin_contacts')
+            .get()
+            .timeout(const Duration(seconds: 4));
       }
 
       Map<String, dynamic>? cloudContacts;
       if (settingsDoc.exists && settingsDoc.data()?['contacts'] != null) {
         cloudContacts = Map<String, dynamic>.from(settingsDoc.data()!['contacts'] as Map);
       } else {
-        final mainDoc = await schoolRef.get();
+        final mainDoc = await schoolRef.get().timeout(const Duration(seconds: 4));
         if (mainDoc.exists && mainDoc.data()?['admin_contacts'] != null) {
           cloudContacts = Map<String, dynamic>.from(mainDoc.data()!['admin_contacts'] as Map);
         }
@@ -965,31 +1345,199 @@ Future<void> showAdministrationContactsDialog(BuildContext context) async {
     }
   }
 
-
   if (!context.mounted) return;
 
-  final dirController =
-  TextEditingController(text: prefs.getString('admin_dir') ?? '');
-  final nazirController =
-  TextEditingController(text: prefs.getString('admin_nazir') ?? '');
-  final admin1Controller =
-  TextEditingController(text: prefs.getString('admin_ext_1') ?? '');
-  final admin2Controller =
-  TextEditingController(text: prefs.getString('admin_ext_2') ?? '');
-  final adminAst1Controller =
-  TextEditingController(text: prefs.getString('admin_ast_1') ?? '');
-  final adminAst2Controller =
-  TextEditingController(text: prefs.getString('admin_ast_2') ?? '');
-  final ecoController =
-  TextEditingController(text: prefs.getString('admin_eco') ?? '');
-  final secController =
-  TextEditingController(text: prefs.getString('admin_sec') ?? '');
-  final labController =
-  TextEditingController(text: prefs.getString('admin_lab') ?? '');
-  final secIn1Controller =
-  TextEditingController(text: prefs.getString('admin_secin_1') ?? '');
-  final secIn2Controller =
-  TextEditingController(text: prefs.getString('admin_secin_2') ?? '');
+  final dirController = TextEditingController(text: prefs.getString('admin_dir') ?? '');
+  final nazirController = TextEditingController(text: prefs.getString('admin_nazir') ?? '');
+  final admin1Controller = TextEditingController(text: prefs.getString('admin_ext_1') ?? '');
+  final admin2Controller = TextEditingController(text: prefs.getString('admin_ext_2') ?? '');
+  final adminAst1Controller = TextEditingController(text: prefs.getString('admin_ast_1') ?? '');
+  final adminAst2Controller = TextEditingController(text: prefs.getString('admin_ast_2') ?? '');
+  final ecoController = TextEditingController(text: prefs.getString('admin_eco') ?? '');
+  final secController = TextEditingController(text: prefs.getString('admin_sec') ?? '');
+  final labController = TextEditingController(text: prefs.getString('admin_lab') ?? '');
+  final secIn1Controller = TextEditingController(text: prefs.getString('admin_secin_1') ?? '');
+  final secIn2Controller = TextEditingController(text: prefs.getString('admin_secin_2') ?? '');
+  final arjanController = TextEditingController(text: '0706438755');
+
+  _syncGlobalAdminPhonesFromMap({
+    'admin_dir': dirController.text.trim(),
+    'admin_nazir': nazirController.text.trim(),
+    'admin_ext_1': admin1Controller.text.trim(),
+    'admin_ext_2': admin2Controller.text.trim(),
+  });
+
+  List<Map<String, dynamic>> collectFilledContacts() {
+    final pairs = [
+      {'title': 'المدير', 'ctrl': dirController},
+      {'title': 'الناظر', 'ctrl': nazirController},
+      {'title': 'الحارس العام 1', 'ctrl': admin1Controller},
+      {'title': 'الحارس العام 2', 'ctrl': admin2Controller},
+      {'title': 'مساعد الحارس العام 1', 'ctrl': adminAst1Controller},
+      {'title': 'مساعد الحارس العام 2', 'ctrl': adminAst2Controller},
+      {'title': 'المقتصد', 'ctrl': ecoController},
+      {'title': 'الكاتب', 'ctrl': secController},
+      {'title': 'محضر المختبر', 'ctrl': labController},
+      {'title': 'الأمن الداخلي 1', 'ctrl': secIn1Controller},
+      {'title': 'الأمن الداخلي 2', 'ctrl': secIn2Controller},
+    ];
+    final List<Map<String, dynamic>> out = [];
+    for (final p in pairs) {
+      final norm = _normalizeAdminPhone((p['ctrl'] as TextEditingController).text);
+      if (norm.isNotEmpty) {
+        out.add({'title': p['title'] as String, 'phone': norm});
+      }
+    }
+    return out;
+  }
+
+  void showAdminGroupMessageDialog(BuildContext parentCtx) {
+    final validContacts = collectFilledContacts();
+    if (validContacts.isEmpty) {
+      ScaffoldMessenger.of(parentCtx).showSnackBar(
+        const SnackBar(content: Text('⚠️ لم يتم إدخال أي رقم هاتف لأطر الإدارة بعد')),
+      );
+      return;
+    }
+    final msgCtrl = TextEditingController(
+      text: 'السلام عليكم، يرجى التنسيق العاجل مع الحراسة العامة للخارجية. شكراً.',
+    );
+    final selectedPhones = validContacts.map((c) => c['phone'].toString()).toSet();
+
+    showDialog(
+      context: parentCtx,
+      builder: (gCtx) => StatefulBuilder(
+        builder: (context, setGState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            backgroundColor: const Color(0xFF1F2937),
+            title: const Text(
+              '📢 رسالة جماعية لأطر الإدارة',
+              style: TextStyle(color: Color(0xFFFDE047), fontSize: 14.5, fontWeight: FontWeight.bold),
+            ),
+            content: SizedBox(
+              width: 420,
+              height: 370,
+              child: Column(
+                children: [
+                  TextField(
+                    controller: msgCtrl,
+                    maxLines: 3,
+                    style: const TextStyle(color: Colors.white, fontSize: 12),
+                    decoration: InputDecoration(
+                      labelText: 'نص الرسالة الموحدة',
+                      filled: true,
+                      fillColor: const Color(0xFF111827),
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: ListView.builder(
+                      itemCount: validContacts.length,
+                      itemBuilder: (_, idx) {
+                        final item = validContacts[idx];
+                        final phone = item['phone'].toString();
+                        return CheckboxListTile(
+                          dense: true,
+                          value: selectedPhones.contains(phone),
+                          activeColor: const Color(0xFF10B981),
+                          title: Text('${item['title']}', style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                          subtitle: SmartPhoneText(
+                            phone: phone,
+                            copyLabel: '${item['title']}',
+                            style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 11, fontWeight: FontWeight.bold),
+                          ),
+                          onChanged: (v) => setGState(() {
+                            if (v == true) {
+                              selectedPhones.add(phone);
+                            } else {
+                              selectedPhones.remove(phone);
+                            }
+                          }),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(gCtx),
+                child: const Text('إغلاق', style: TextStyle(color: Colors.grey)),
+              ),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0284C7)),
+                icon: const Icon(Icons.sms, size: 14, color: Colors.white),
+                label: Text('SMS جماعي (${selectedPhones.length})', style: const TextStyle(color: Colors.white, fontSize: 11.5)),
+                onPressed: selectedPhones.isEmpty
+                    ? null
+                    : () async {
+                  final txt = msgCtrl.text.trim();
+                  if (txt.isEmpty) return;
+                  Navigator.pop(gCtx);
+                  final sep = (!kIsWeb && Platform.isIOS) ? ',' : ';';
+                  final phonesJoined = selectedPhones.join(sep);
+                  final uri = Uri(scheme: 'sms', path: phonesJoined, queryParameters: {'body': txt});
+                  try {
+                    final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+                    if (ok) return;
+                  } catch (_) {}
+                  await Clipboard.setData(ClipboardData(text: 'الأرقام: $phonesJoined\n\n$txt'));
+                  messenger.showSnackBar(
+                    const SnackBar(
+                      content: Text('📋 تم نسخ الأرقام ونص الرسالة للحافظة!'),
+                      backgroundColor: Colors.orange,
+                    ),
+                  );
+                },
+              ),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF25D366)),
+                icon: const Icon(Icons.chat, size: 14, color: Colors.white),
+                label: Text('واتساب تتابعي (${selectedPhones.length})', style: const TextStyle(color: Colors.white, fontSize: 11.5)),
+                onPressed: selectedPhones.isEmpty
+                    ? null
+                    : () async {
+                  final txt = msgCtrl.text.trim();
+                  if (txt.isEmpty) return;
+                  final list = selectedPhones.toList();
+                  Navigator.pop(gCtx);
+                  for (int i = 0; i < list.length; i++) {
+                    await _launchContactAction(list[i], 'whatsapp', messageBody: txt);
+                    if (i < list.length - 1 && parentCtx.mounted) {
+                      final cont = await showDialog<bool>(
+                        context: parentCtx,
+                        barrierDismissible: false,
+                        builder: (nCtx) => Directionality(
+                          textDirection: TextDirection.rtl,
+                          child: AlertDialog(
+                            backgroundColor: const Color(0xFF1F2937),
+                            title: const Text('الطابور التتابعي للإدارة', style: TextStyle(color: Color(0xFFFDE047), fontSize: 14)),
+                            content: Text('تم فتح محادثة ${list[i]} (${i + 1} من ${list.length}). اضغط التالي للمستلم الموالي.', style: const TextStyle(color: Colors.white, fontSize: 12)),
+                            actions: [
+                              TextButton(onPressed: () => Navigator.pop(nCtx, false), child: const Text('إيقاف', style: TextStyle(color: Colors.red))),
+                              ElevatedButton(
+                                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF15803D)),
+                                onPressed: () => Navigator.pop(nCtx, true),
+                                child: const Text('التالي', style: TextStyle(color: Colors.white)),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                      if (cont != true) break;
+                    }
+                  }
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   showDialog(
     context: context,
@@ -999,41 +1547,43 @@ Future<void> showAdministrationContactsDialog(BuildContext context) async {
         backgroundColor: const Color(0xFF1F2937),
         title: Row(
           children: [
-            const Icon(Icons.admin_panel_settings,
-                color: Color(0xFFFDE047), size: 22),
+            const Icon(Icons.admin_panel_settings, color: Color(0xFFFDE047), size: 22),
             const SizedBox(width: 8),
             const Expanded(
-              child: Text('🏢 أرقام هواتف الإدارة التربوية',
-                  style: TextStyle(color: Color(0xFFFDE047), fontSize: 15)),
+              child: Text(
+                '🏢 أرقام هواتف الإدارة التربوية و ARJAN',
+                style: TextStyle(color: Color(0xFFFDE047), fontSize: 14.5, fontWeight: FontWeight.bold),
+              ),
+            ),
+            IconButton(
+              tooltip: 'رسالة جماعية للإدارة',
+              icon: const Icon(Icons.campaign, color: Color(0xFF38BDF8), size: 21),
+              onPressed: () => showAdminGroupMessageDialog(ctx),
             ),
             Icon(
               schoolCode.isNotEmpty ? Icons.cloud_done : Icons.cloud_off,
-              color: schoolCode.isNotEmpty
-                  ? const Color(0xFF34D399)
-                  : Colors.orangeAccent,
+              color: schoolCode.isNotEmpty ? const Color(0xFF34D399) : Colors.orangeAccent,
               size: 18,
             ),
           ],
         ),
         content: SizedBox(
-          width: 450,
-          height: 400,
+          width: 480,
+          height: 410,
           child: ListView(
             children: [
-              buildAdminContactItem('المدير', dirController),
-              buildAdminContactItem('الناظر', nazirController),
-              buildAdminContactItem('الحارس العام 1', admin1Controller),
-              buildAdminContactItem('الحارس العام 2', admin2Controller),
-              buildAdminContactItem('مساعد الحارس العام 1', adminAst1Controller),
-              buildAdminContactItem('مساعد الحارس العام 2', adminAst2Controller),
-              buildAdminContactItem('المقتصد', ecoController),
-              buildAdminContactItem('الكاتب', secController),
-              buildAdminContactItem('محضر المختبر', labController),
-              buildAdminContactItem('الأمن الداخلي 1', secIn1Controller),
-              buildAdminContactItem('الأمن الداخلي 2', secIn2Controller),
-              buildAdminContactItem('ARJAN (رقم المطور)',
-                  TextEditingController(text: '0706438755'),
-                  isReadOnly: true),
+              buildAdminContactItem('المدير', dirController, context: ctx),
+              buildAdminContactItem('الناظر', nazirController, context: ctx),
+              buildAdminContactItem('الحارس العام 1', admin1Controller, context: ctx),
+              buildAdminContactItem('الحارس العام 2', admin2Controller, context: ctx),
+              buildAdminContactItem('مساعد الحارس العام 1', adminAst1Controller, context: ctx),
+              buildAdminContactItem('مساعد الحارس العام 2', adminAst2Controller, context: ctx),
+              buildAdminContactItem('المقتصد', ecoController, context: ctx),
+              buildAdminContactItem('الكاتب', secController, context: ctx),
+              buildAdminContactItem('محضر المختبر', labController, context: ctx),
+              buildAdminContactItem('الأمن الداخلي 1', secIn1Controller, context: ctx),
+              buildAdminContactItem('الأمن الداخلي 2', secIn2Controller, context: ctx),
+              buildAdminContactItem('ARJAN (الدعم الفني)', arjanController, isReadOnly: true, context: ctx),
             ],
           ),
         ),
@@ -1046,94 +1596,136 @@ Future<void> showAdministrationContactsDialog(BuildContext context) async {
             onPressed: () async {
               final dialogMessenger = ScaffoldMessenger.of(ctx);
               try {
+                final excel = Excel.createExcel();
+                final sheet = excel['Sheet1'];
+                excel.setDefaultSheet('Sheet1');
+                sheet.cell(CellIndex.indexByString('F1')).value = TextCellValue('المهمة');
+                sheet.cell(CellIndex.indexByString('G1')).value = TextCellValue('رقم الهاتف');
+
+                final rowsData = [
+                  ['المدير', dirController.text.trim()],
+                  ['الناظر', nazirController.text.trim()],
+                  ['الحارس العام 1', admin1Controller.text.trim()],
+                  ['الحارس العام 2', admin2Controller.text.trim()],
+                  ['مساعد الحارس العام 1', adminAst1Controller.text.trim()],
+                  ['مساعد الحارس العام 2', adminAst2Controller.text.trim()],
+                  ['المقتصد', ecoController.text.trim()],
+                  ['الكاتب', secController.text.trim()],
+                  ['محضر المختبر', labController.text.trim()],
+                  ['الأمن الداخلي 1', secIn1Controller.text.trim()],
+                  ['الأمن الداخلي 2', secIn2Controller.text.trim()],
+                ];
+                for (int i = 0; i < rowsData.length; i++) {
+                  final r = i + 2;
+                  sheet.cell(CellIndex.indexByString('F$r')).value = TextCellValue(rowsData[i][0]);
+                  sheet.cell(CellIndex.indexByString('G$r')).value = TextCellValue(rowsData[i][1]);
+                }
+
+                final bytes = excel.save();
+                if (bytes != null) {
+                  final outPath = await WeeklyAbsenceBridgeService.buildSafeOutputPath('ارقام_الادارة_التربوية.xlsx');
+                  File(outPath)
+                    ..createSync(recursive: true)
+                    ..writeAsBytesSync(bytes);
+                  dialogMessenger.showSnackBar(
+                    SnackBar(content: Text('✅ تم تصدير اللائحة إلى: $outPath'), backgroundColor: Colors.green),
+                  );
+                }
+              } catch (e) {
+                dialogMessenger.showSnackBar(
+                  SnackBar(content: Text('❌ تعذر التصدير: $e'), backgroundColor: Colors.red),
+                );
+              }
+            },
+            icon: const Icon(Icons.download, size: 13, color: Colors.white),
+            label: const Text('تصدير', style: TextStyle(color: Colors.white, fontSize: 12)),
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFD97706)),
+          ),
+          ElevatedButton.icon(
+            onPressed: () async {
+              final dialogMessenger = ScaffoldMessenger.of(ctx);
+              try {
                 const XTypeGroup excelGroup = XTypeGroup(
-                    label: 'Excel Files',
-                    extensions: <String>['xlsx', 'xls']);
-                final XFile? file = await openFile(
-                    acceptedTypeGroups: <XTypeGroup>[excelGroup]);
+                  label: 'Excel Files',
+                  extensions: <String>['xlsx', 'xls'],
+                );
+                final XFile? file = await openFile(acceptedTypeGroups: <XTypeGroup>[excelGroup]);
                 if (file == null) return;
 
                 final Uint8List bytes = await file.readAsBytes();
-                final excel = Excel.decodeBytes(bytes);
+                if (bytes.length >= 4 &&
+                    bytes[0] == 0xD0 &&
+                    bytes[1] == 0xCF &&
+                    bytes[2] == 0x11 &&
+                    bytes[3] == 0xE0) {
+                  dialogMessenger.showSnackBar(const SnackBar(
+                    content: Text('⚠️ الملف بصيغة .xls القديمة — أعد حفظه بصيغة .xlsx من Excel'),
+                    backgroundColor: Colors.orange,
+                  ));
+                  return;
+                }
 
+                final excel = Excel.decodeBytes(bytes);
                 for (final table in excel.tables.keys) {
                   final sheet = excel.tables[table];
                   if (sheet == null) continue;
 
                   for (final row in sheet.rows) {
                     if (row.length > 6) {
-                      final String task =
-                          row[5]?.value?.toString().trim() ?? '';
-                      String phone = row[6]?.value?.toString().trim() ?? '';
-
-                      if (phone.endsWith('.0')) {
-                        phone = phone.substring(0, phone.length - 2);
-                      }
-                      if (!phone.startsWith('0') && phone.length == 9) {
-                        phone = '0$phone';
-                      }
+                      final String task = row[5]?.value?.toString().trim() ?? '';
+                      final String rawPhone = row[6]?.value?.toString().trim() ?? '';
+                      final String phone = _normalizeAdminPhone(rawPhone);
+                      if (phone.isEmpty) continue;
 
                       if (task == 'المدير') dirController.text = phone;
                       if (task == 'الناظر') nazirController.text = phone;
-                      if (task == 'الحارس العام 1') {
-                        admin1Controller.text = phone;
-                      }
-                      if (task == 'الحارس العام 2') {
-                        admin2Controller.text = phone;
-                      }
-                      if (task == 'مساعد الحارس العام 1') {
-                        adminAst1Controller.text = phone;
-                      }
-                      if (task == 'مساعد الحارس العام 2') {
-                        adminAst2Controller.text = phone;
-                      }
+                      if (task == 'الحارس العام 1') admin1Controller.text = phone;
+                      if (task == 'الحارس العام 2') admin2Controller.text = phone;
+                      if (task == 'مساعد الحارس العام 1') adminAst1Controller.text = phone;
+                      if (task == 'مساعد الحارس العام 2') adminAst2Controller.text = phone;
                       if (task == 'المقتصد') ecoController.text = phone;
                       if (task == 'الكاتب') secController.text = phone;
                       if (task == 'محضر المختبر') labController.text = phone;
-                      if (task == 'الأمن الداخلي 1') {
-                        secIn1Controller.text = phone;
-                      }
-                      if (task == 'الأمن الداخلي 2') {
-                        secIn2Controller.text = phone;
-                      }
+                      if (task == 'الأمن الداخلي 1') secIn1Controller.text = phone;
+                      if (task == 'الأمن الداخلي 2') secIn2Controller.text = phone;
                     }
                   }
                 }
                 dialogMessenger.showSnackBar(const SnackBar(
-                    content: Text(
-                        '✅ تم الاستيراد — اضغط على "حفظ" لتأكيد الرفع السحابي'),
-                    backgroundColor: Colors.green));
+                  content: Text('✅ تم الاستيراد — اضغط على "حفظ" لتأكيد الرفع السحابي'),
+                  backgroundColor: Colors.green,
+                ));
               } catch (e) {
                 dialogMessenger.showSnackBar(const SnackBar(
-                    content: Text('❌ خطأ في قراءة ملف الإكسل'),
-                    backgroundColor: Colors.red));
+                  content: Text('❌ خطأ في قراءة ملف الإكسل'),
+                  backgroundColor: Colors.red,
+                ));
               }
             },
             icon: const Icon(Icons.file_upload, size: 13, color: Colors.white),
-            label: const Text('استيراد',
-                style: TextStyle(color: Colors.white, fontSize: 12)),
-            style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF2563EB)),
+            label: const Text('استيراد', style: TextStyle(color: Colors.white, fontSize: 12)),
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF2563EB)),
           ),
           ElevatedButton.icon(
             onPressed: () async {
               final Map<String, String> adminContacts = {
-                'admin_dir': dirController.text.trim(),
-                'admin_nazir': nazirController.text.trim(),
-                'admin_ext_1': admin1Controller.text.trim(),
-                'admin_ext_2': admin2Controller.text.trim(),
-                'admin_ast_1': adminAst1Controller.text.trim(),
-                'admin_ast_2': adminAst2Controller.text.trim(),
-                'admin_eco': ecoController.text.trim(),
-                'admin_sec': secController.text.trim(),
-                'admin_lab': labController.text.trim(),
-                'admin_secin_1': secIn1Controller.text.trim(),
-                'admin_secin_2': secIn2Controller.text.trim(),
+                'admin_dir': _normalizeAdminPhone(dirController.text).isNotEmpty ? _normalizeAdminPhone(dirController.text) : dirController.text.trim(),
+                'admin_nazir': _normalizeAdminPhone(nazirController.text).isNotEmpty ? _normalizeAdminPhone(nazirController.text) : nazirController.text.trim(),
+                'admin_ext_1': _normalizeAdminPhone(admin1Controller.text).isNotEmpty ? _normalizeAdminPhone(admin1Controller.text) : admin1Controller.text.trim(),
+                'admin_ext_2': _normalizeAdminPhone(admin2Controller.text).isNotEmpty ? _normalizeAdminPhone(admin2Controller.text) : admin2Controller.text.trim(),
+                'admin_ast_1': _normalizeAdminPhone(adminAst1Controller.text).isNotEmpty ? _normalizeAdminPhone(adminAst1Controller.text) : adminAst1Controller.text.trim(),
+                'admin_ast_2': _normalizeAdminPhone(adminAst2Controller.text).isNotEmpty ? _normalizeAdminPhone(adminAst2Controller.text) : adminAst2Controller.text.trim(),
+                'admin_eco': _normalizeAdminPhone(ecoController.text).isNotEmpty ? _normalizeAdminPhone(ecoController.text) : ecoController.text.trim(),
+                'admin_sec': _normalizeAdminPhone(secController.text).isNotEmpty ? _normalizeAdminPhone(secController.text) : secController.text.trim(),
+                'admin_lab': _normalizeAdminPhone(labController.text).isNotEmpty ? _normalizeAdminPhone(labController.text) : labController.text.trim(),
+                'admin_secin_1': _normalizeAdminPhone(secIn1Controller.text).isNotEmpty ? _normalizeAdminPhone(secIn1Controller.text) : secIn1Controller.text.trim(),
+                'admin_secin_2': _normalizeAdminPhone(secIn2Controller.text).isNotEmpty ? _normalizeAdminPhone(secIn2Controller.text) : secIn2Controller.text.trim(),
               };
 
               for (final entry in adminContacts.entries) {
                 await prefs.setString(entry.key, entry.value);
               }
+              _syncGlobalAdminPhonesFromMap(adminContacts);
 
               bool cloudSaved = false;
               String cloudError = '';
@@ -1147,7 +1739,7 @@ Future<void> showAdministrationContactsDialog(BuildContext context) async {
                       .set({
                     'contacts': adminContacts,
                     'updated_at': FieldValue.serverTimestamp(),
-                  }, SetOptions(merge: true));
+                  }, SetOptions(merge: true)).timeout(const Duration(seconds: 6));
                   cloudSaved = true;
                 } catch (e) {
                   cloudError = e.toString();
@@ -1163,17 +1755,13 @@ Future<void> showAdministrationContactsDialog(BuildContext context) async {
                   content: Text(cloudSaved
                       ? '✅ تم حفظ أرقام الإدارة محلياً وسحابياً ☁️ بنجاح'
                       : '⚠️ تم الحفظ محلياً فقط (تعذر الرفع السحابي: $cloudError)'),
-                  backgroundColor:
-                  cloudSaved ? Colors.green : Colors.orange[800],
+                  backgroundColor: cloudSaved ? Colors.green : Colors.orange[800],
                 ),
               );
-
             },
             icon: const Icon(Icons.save, size: 13, color: Colors.white),
-            label: const Text('حفظ',
-                style: TextStyle(color: Colors.white, fontSize: 12)),
-            style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF15803D)),
+            label: const Text('حفظ', style: TextStyle(color: Colors.white, fontSize: 12)),
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF15803D)),
           ),
         ],
       ),
@@ -1181,19 +1769,21 @@ Future<void> showAdministrationContactsDialog(BuildContext context) async {
   );
 }
 
-// 🟢 التصميم الجديد لحقل الإدخال مع الأزرار الثلاثة
-Widget buildAdminContactItem(String title, TextEditingController controller, {bool isReadOnly = false}) {
+Widget buildAdminContactItem(
+    String title,
+    TextEditingController controller, {
+      bool isReadOnly = false,
+      BuildContext? context,
+    }) {
   return Padding(
     padding: const EdgeInsets.only(bottom: 10),
     child: Row(
       children: [
-        // حقل الإدخال (على اليمين)
         Expanded(
           flex: 3,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // 🟢 تغيير لون العنوان إلى أزرق مميز
               Text(title, style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 12, fontWeight: FontWeight.bold)),
               const SizedBox(height: 4),
               TextField(
@@ -1214,7 +1804,6 @@ Widget buildAdminContactItem(String title, TextEditingController controller, {bo
           ),
         ),
         const SizedBox(width: 8),
-        // الأزرار الثلاثة (على اليسار)
         Expanded(
           flex: 2,
           child: Padding(
@@ -1223,17 +1812,20 @@ Widget buildAdminContactItem(String title, TextEditingController controller, {bo
               mainAxisAlignment: MainAxisAlignment.spaceEvenly,
               children: [
                 InkWell(
-                  onTap: () => _launchContactAction(controller.text, 'call'),
-                  child: CircleAvatar(radius: 14, backgroundColor: Colors.blue[800], child: const Icon(Icons.phone, size: 13, color: Colors.white)),
-                ),
-                // 🟢 زر الواتساب بلون أخضر مميز وأيقونة مختلفة لتفادي التشابه
-                InkWell(
-                  onTap: () => _launchContactAction(controller.text, 'whatsapp'),
-                  child: const CircleAvatar(radius: 14, backgroundColor: Color(0xFF25D366), child: Icon(Icons.wechat, size: 16, color: Colors.white)),
+                  onTap: () => _launchContactAction(controller.text, 'call', context: context),
+                  child: CircleAvatar(radius: 13, backgroundColor: Colors.blue[800], child: const Icon(Icons.phone, size: 12, color: Colors.white)),
                 ),
                 InkWell(
-                  onTap: () => _launchContactAction(controller.text, 'sms'),
-                  child: CircleAvatar(radius: 14, backgroundColor: Colors.blue[800], child: const Icon(Icons.sms, size: 13, color: Colors.white)),
+                  onTap: () => _launchContactAction(controller.text, 'whatsapp', context: context),
+                  child: const CircleAvatar(radius: 13, backgroundColor: Color(0xFF25D366), child: Icon(Icons.wechat, size: 15, color: Colors.white)),
+                ),
+                InkWell(
+                  onTap: () => _launchContactAction(controller.text, 'sms', context: context),
+                  child: CircleAvatar(radius: 13, backgroundColor: const Color(0xFF0284C7), child: const Icon(Icons.sms, size: 12, color: Colors.white)),
+                ),
+                InkWell(
+                  onTap: () => _launchContactAction(controller.text, 'copy', context: context),
+                  child: const CircleAvatar(radius: 13, backgroundColor: Color(0xFF374151), child: Icon(Icons.copy, size: 12, color: Color(0xFFFDE047))),
                 ),
               ],
             ),
@@ -1242,6 +1834,177 @@ Widget buildAdminContactItem(String title, TextEditingController controller, {bo
       ],
     ),
   );
+}
+
+class AppThemeHelper {
+  AppThemeHelper._();
+
+  static bool isLight(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.light;
+
+  static LinearGradient pageGradient(BuildContext context) {
+    if (isLight(context)) {
+      return const LinearGradient(
+        colors: [Color(0xFFE0ECFF), Color(0xFFF3F4F6)],
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+      );
+    }
+    return const LinearGradient(
+      colors: [Color(0xFF1E1B4B), Color(0xFF111827)],
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+    );
+  }
+
+  static Color surface(BuildContext context) =>
+      isLight(context) ? Colors.white : const Color(0xFF1F2937);
+
+  static Color surfaceAlt(BuildContext context) =>
+      isLight(context) ? const Color(0xFFF8FAFC) : const Color(0xFF111827);
+
+  static Color cardMuted(BuildContext context) =>
+      isLight(context) ? const Color(0xFFF1F5F9) : const Color(0xFF374151);
+
+  static Color textPrimary(BuildContext context) =>
+      isLight(context) ? const Color(0xFF111827) : Colors.white;
+
+  static Color textSecondary(BuildContext context) =>
+      isLight(context) ? const Color(0xFF475569) : Colors.white70;
+
+  static Color accentTitle(BuildContext context) =>
+      isLight(context) ? const Color(0xFFB45309) : const Color(0xFFFDE047);
+
+  static Color accentLink(BuildContext context) =>
+      isLight(context) ? const Color(0xFF0369A1) : const Color(0xFF38BDF8);
+
+  static Color accentSubLink(BuildContext context) =>
+      isLight(context) ? const Color(0xFF1D4ED8) : const Color(0xFF93C5FD);
+
+  static Color border(BuildContext context) =>
+      isLight(context) ? const Color(0xFFCBD5E1) : const Color(0xFF374151);
+}
+
+Future<void> openAppDocumentsFolder(BuildContext context) async {
+  try {
+    final String folderPath = await WeeklyAbsenceBridgeService.buildSafeOutputPath('');
+    final Directory dir = Directory(folderPath);
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+
+    if (!kIsWeb && Platform.isWindows) {
+      await Process.run('explorer.exe', [dir.path]);
+      return;
+    }
+
+    if (!context.mounted) return;
+    final List<File> files = dir
+        .listSync()
+        .whereType<File>()
+        .toList()
+      ..sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
+
+    await showModalBottomSheet(
+      context: context,
+      backgroundColor: AppThemeHelper.surface(context),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetCtx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: SizedBox(
+            height: 400,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.folder_open, color: Color(0xFF10B981)),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '📂 مجلد الوثائق (${files.length} ملف)',
+                        style: TextStyle(
+                          color: AppThemeHelper.textPrimary(sheetCtx),
+                          fontWeight: FontWeight.bold,
+                          fontSize: 15,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      icon: Icon(Icons.close, color: AppThemeHelper.textSecondary(sheetCtx)),
+                      onPressed: () => Navigator.pop(sheetCtx),
+                    ),
+                  ],
+                ),
+                Text(
+                  dir.path,
+                  style: TextStyle(color: AppThemeHelper.accentLink(sheetCtx), fontSize: 11),
+                ),
+                const Divider(),
+                Expanded(
+                  child: files.isEmpty
+                      ? Center(
+                    child: Text(
+                      'المجلد فارغ حالياً — ستظهر هنا جميع ملفات PDF و Excel المحفوظة.',
+                      style: TextStyle(color: AppThemeHelper.textSecondary(sheetCtx), fontSize: 12),
+                      textAlign: TextAlign.center,
+                    ),
+                  )
+                      : ListView.builder(
+                    itemCount: files.length,
+                    itemBuilder: (_, idx) {
+                      final f = files[idx];
+                      final name = f.path.split(Platform.pathSeparator).last;
+                      final isPdf = name.toLowerCase().endsWith('.pdf');
+                      return Card(
+                        color: AppThemeHelper.cardMuted(sheetCtx),
+                        margin: const EdgeInsets.only(bottom: 6),
+                        child: ListTile(
+                          dense: true,
+                          leading: Icon(
+                            isPdf ? Icons.picture_as_pdf : Icons.table_view,
+                            color: isPdf ? const Color(0xFFEF4444) : const Color(0xFF10B981),
+                          ),
+                          title: Text(
+                            name,
+                            style: TextStyle(
+                              color: AppThemeHelper.textPrimary(sheetCtx),
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            DateFormat('yyyy-MM-dd HH:mm').format(f.lastModifiedSync()),
+                            style: TextStyle(color: AppThemeHelper.textSecondary(sheetCtx), fontSize: 10),
+                          ),
+                          trailing: IconButton(
+                            icon: Icon(Icons.open_in_new, color: AppThemeHelper.accentLink(sheetCtx), size: 19),
+                            onPressed: () => OpenFile.open(f.path),
+                          ),
+                          onTap: () => OpenFile.open(f.path),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  } catch (e) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('⚠️ تعذر فتح مجلد الوثائق: $e'), backgroundColor: Colors.red),
+      );
+    }
+  }
 }
 
 void main() async {
@@ -1295,20 +2058,59 @@ class MyApp extends StatelessWidget {
             brightness: Brightness.light,
             scaffoldBackgroundColor: const Color(0xFFF3F4F6),
             cardColor: Colors.white,
+            dividerColor: const Color(0xFFE2E8F0),
             primarySwatch: Colors.blue,
             colorScheme: ColorScheme.fromSeed(
-              seedColor: const Color(0xFF0F766E),
+              seedColor: const Color(0xFF1E40AF),
               brightness: Brightness.light,
+              surface: Colors.white,
             ),
             appBarTheme: const AppBarTheme(
-              backgroundColor: Color(0xFF0F766E),
+              backgroundColor: Color(0xFF1E40AF),
               foregroundColor: Colors.white,
+            ),
+            dialogTheme: const DialogThemeData(
+              backgroundColor: Colors.white,
+              titleTextStyle: TextStyle(color: Color(0xFF111827), fontWeight: FontWeight.bold, fontSize: 16),
+              contentTextStyle: TextStyle(color: Color(0xFF1F2937), fontSize: 13),
+            ),
+            bottomSheetTheme: const BottomSheetThemeData(
+              backgroundColor: Colors.white,
+            ),
+            inputDecorationTheme: InputDecorationTheme(
+              filled: true,
+              fillColor: const Color(0xFFF8FAFC),
+              labelStyle: const TextStyle(color: Color(0xFF1E40AF), fontSize: 12),
+              hintStyle: const TextStyle(color: Color(0xFF64748B), fontSize: 11.5),
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+            ),
+            textTheme: const TextTheme(
+              bodyLarge: TextStyle(color: Color(0xFF111827)),
+              bodyMedium: TextStyle(color: Color(0xFF1F2937)),
+              bodySmall: TextStyle(color: Color(0xFF475569)),
             ),
           ),
           darkTheme: ThemeData(
             brightness: Brightness.dark,
             scaffoldBackgroundColor: const Color(0xFF111827),
+            cardColor: const Color(0xFF1F2937),
+            dividerColor: const Color(0xFF374151),
             primarySwatch: Colors.blue,
+            colorScheme: ColorScheme.fromSeed(
+              seedColor: const Color(0xFF38BDF8),
+              brightness: Brightness.dark,
+              surface: const Color(0xFF1F2937),
+            ),
+            appBarTheme: const AppBarTheme(
+              backgroundColor: Color(0xFF1E40AF),
+              foregroundColor: Colors.white,
+            ),
+            dialogTheme: const DialogThemeData(
+              backgroundColor: Color(0xFF1F2937),
+            ),
+            bottomSheetTheme: const BottomSheetThemeData(
+              backgroundColor: Color(0xFF1F2937),
+            ),
           ),
           home: const ActivationWrapper(),
         );
@@ -1892,6 +2694,7 @@ class _ActivationPageState extends State<ActivationPage> {
                     const SizedBox(height: 2),
                     TextField(
                       controller: _schoolCodeController,
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
                       decoration: InputDecoration(
                         hintText: 'أدخل كود المؤسسة (مثال: XYZ)...',
                         hintStyle: const TextStyle(color: Colors.grey, fontSize: 11),
@@ -1909,6 +2712,7 @@ class _ActivationPageState extends State<ActivationPage> {
                     const SizedBox(height: 2),
                     TextField(
                       controller: _adminNameController,
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
                       decoration: InputDecoration(
                         hintText: 'أدخل الاسم الكامل...',
                         hintStyle: const TextStyle(color: Colors.grey, fontSize: 11),
@@ -1927,6 +2731,7 @@ class _ActivationPageState extends State<ActivationPage> {
                     TextField(
                       controller: _phoneController,
                       keyboardType: TextInputType.phone,
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
                       decoration: InputDecoration(
                         hintText: 'أدخل هاتفك (مثال: 07XXXXXXXX)...',
                         hintStyle: const TextStyle(color: Colors.grey, fontSize: 11),
@@ -1982,6 +2787,7 @@ class _ActivationPageState extends State<ActivationPage> {
                     const SizedBox(height: 2),
                     TextField(
                       controller: _codeController,
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
                       decoration: InputDecoration(
                         hintText: 'أدخل الكود (مثال: ARJAN-XXXX-XXXX)...',
                         hintStyle: const TextStyle(color: Colors.grey, fontSize: 11),
@@ -2225,16 +3031,17 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   Widget _buildDashboardItem(BuildContext context, {required String title, required IconData icon, required Color color, required VoidCallback onTap}) {
+    final bool light = AppThemeHelper.isLight(context);
     return InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(15),
       child: Container(
         decoration: BoxDecoration(
-          color: const Color(0xFF1F2937),
+          color: AppThemeHelper.surface(context),
           borderRadius: BorderRadius.circular(15),
-          border: Border.all(color: color.withValues(alpha: 0.5), width: 1.5),
+          border: Border.all(color: color.withValues(alpha: light ? 0.65 : 0.5), width: 1.5),
           boxShadow: [
-            BoxShadow(color: color.withValues(alpha: 0.2), blurRadius: 8, offset: const Offset(0, 4)),
+            BoxShadow(color: color.withValues(alpha: light ? 0.16 : 0.2), blurRadius: 8, offset: const Offset(0, 4)),
           ],
         ),
         child: Column(
@@ -2242,14 +3049,14 @@ class _DashboardPageState extends State<DashboardPage> {
           children: [
             Container(
               padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(color: color.withValues(alpha: 0.1), shape: BoxShape.circle),
+              decoration: BoxDecoration(color: color.withValues(alpha: light ? 0.14 : 0.1), shape: BoxShape.circle),
               child: Icon(icon, size: 40, color: color),
             ),
             const SizedBox(height: 12),
             Text(
               title,
               textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Colors.white),
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: AppThemeHelper.textPrimary(context)),
             ),
           ],
         ),
@@ -2264,9 +3071,9 @@ class _DashboardPageState extends State<DashboardPage> {
         return Directionality(
           textDirection: TextDirection.rtl,
           child: AlertDialog(
-            backgroundColor: const Color(0xFF1F2937),
-            title: const Text('تأكيد الخروج', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-            content: const Text('هل أنت متأكد أنك تريد تسجيل الخروج؟', style: TextStyle(color: Colors.white70)),
+            backgroundColor: AppThemeHelper.surface(context),
+            title: Text('تأكيد الخروج', style: TextStyle(color: AppThemeHelper.textPrimary(context), fontWeight: FontWeight.bold)),
+            content: Text('هل أنت متأكد أنك تريد تسجيل الخروج؟', style: TextStyle(color: AppThemeHelper.textSecondary(context))),
             actions: [
               TextButton(
                 onPressed: () => Navigator.of(context).pop(),
@@ -2294,11 +3101,6 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
-
-
-
-
-
   @override
   Widget build(BuildContext context) {
     return Directionality(
@@ -2311,6 +3113,14 @@ class _DashboardPageState extends State<DashboardPage> {
           elevation: 0,
           actions: [
             IconButton(
+              icon: Icon(
+                AppThemeHelper.isLight(context) ? Icons.dark_mode : Icons.light_mode,
+                color: const Color(0xFFFDE047),
+              ),
+              onPressed: () => ThemeModeService.toggle(),
+              tooltip: 'تبديل الوضع الليلي / النهاري',
+            ),
+            IconButton(
               icon: const Icon(Icons.logout, color: Colors.white),
               onPressed: () => _showLogoutConfirmationDialog(context),
               tooltip: 'تسجيل الخروج',
@@ -2318,12 +3128,8 @@ class _DashboardPageState extends State<DashboardPage> {
           ],
         ),
         body: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              colors: [Color(0xFF1E1B4B), Color(0xFF111827)],
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-            ),
+          decoration: BoxDecoration(
+            gradient: AppThemeHelper.pageGradient(context),
           ),
           child: Padding(
             padding: const EdgeInsets.all(20.0),
@@ -3121,54 +3927,257 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
   Map<String, dynamic> _studentLogs = {};
   String? _pendingWhatsAppStudentCode;
   String? _pendingTeacherAlertStudentCode;
+  String? _selectedTrackingNotifId;
   StreamSubscription<DocumentSnapshot>? _schoolDocSubscription;
+  StreamSubscription<QuerySnapshot>? _studentArchiveSubscription;
   Timer? _copyHoldTimer;
+  static int _notifCounter = 0;
 
-  String _cleanPhoneForCallOrSms(String raw) {
-    String cleaned = raw.trim().replaceAll(RegExp(r'\.0+$'), '').replaceAll(RegExp(r'[^\d+]'), '');
-    if (cleaned.startsWith('00212')) {
-      cleaned = '0${cleaned.substring(5)}';
-    } else if (cleaned.startsWith('+212')) {
-      cleaned = '0${cleaned.substring(4)}';
-    } else if (cleaned.startsWith('212') && cleaned.length >= 12) {
-      cleaned = '0${cleaned.substring(3)}';
-    } else if (cleaned.length == 9 && !cleaned.startsWith('0')) {
-      cleaned = '0$cleaned';
-    }
-    return cleaned;
+  String _generateNotificationId(String studentCode) {
+    _notifCounter++;
+    return 'N_${DateTime.now().microsecondsSinceEpoch}_${studentCode}_$_notifCounter';
   }
 
-  String _cleanPhoneForWhatsApp(String raw) {
-    String digits = raw.trim().replaceAll(RegExp(r'\.0+$'), '').replaceAll(RegExp(r'\D'), '');
-    if (digits.startsWith('00212')) {
-      digits = '212${digits.substring(5)}';
-    } else if (digits.length == 9 && !digits.startsWith('0')) {
-      digits = '212$digits';
-    } else if (digits.startsWith('0')) {
-      digits = '212${digits.substring(1)}';
-    }
-    return digits;
+  String _normSearchAr(String s) {
+    return s
+        .replaceAll(RegExp(r'[أإآ]'), 'ا')
+        .replaceAll('ة', 'ه')
+        .replaceAll('ى', 'ي')
+        .replaceAll(RegExp(r'[\u064B-\u065F\u0670]'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim()
+        .toLowerCase();
   }
 
-  Future<void> _launchExternalFast(Uri primaryUri, {Uri? fallbackUri, String? errorText}) async {
+  bool _isStudentFemale(Map<dynamic, dynamic> student) {
+    final g = (student['gender'] ?? student['sexe'] ?? '').toString();
+    final nm = (student['name'] ?? student['full_name'] ?? '').toString();
+    return WeeklyAbsenceBridgeService._detectIsFemale(g, nm);
+  }
+
+  Uri _buildSmsUri(String pathOrPhones, String body) {
+    return Uri.parse(
+      'sms:$pathOrPhones?body=${Uri.encodeComponent(body)}',
+    );
+  }
+
+  Future<bool> _launchSmsOrCopyFallback(
+      String pathOrPhones,
+      String body, {
+        String? errorText,
+      }) async {
+    final smsUri = _buildSmsUri(pathOrPhones, body);
+    try {
+      final launched = await launchUrl(smsUri, mode: LaunchMode.externalApplication);
+      if (launched) return true;
+    } catch (_) {}
+    if (!kIsWeb && Platform.isWindows) {
+      await Clipboard.setData(ClipboardData(text: 'الأرقام: $pathOrPhones\n\n$body'));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('📋 لا يوجد تطبيق SMS افتراضي على الحاسوب — تم نسخ الأرقام ونص الرسالة للحافظة!'),
+            backgroundColor: Colors.orange,
+          ),
+        );
+      }
+      return false;
+    }
+    return _launchExternalFast(
+      smsUri,
+      errorText: errorText ?? '❌ تعذر فتح تطبيق الرسائل النصية',
+    );
+  }
+
+  void _ensureHistoryItemFields(
+      Map<String, dynamic> item,
+      String studentCode,
+      int index,
+      Map<String, dynamic> parentLog,
+      ) {
+    final dt = (item['date'] ?? '').toString().trim();
+    final viol = (item['violation'] ?? item['title'] ?? '').toString().trim();
+    final existingId = (item['notification_id'] ?? '').toString().trim();
+    if (existingId.isEmpty) {
+      final dayOnly = dt.length >= 10 ? dt.substring(0, 10) : dt;
+      item['notification_id'] =
+      'LEG_${studentCode}_${dayOnly}_${viol.hashCode.abs()}_$index';
+    }
+    if (item['responded'] != 'نعم' && item['responded'] != 'لا') {
+      item['responded'] = parentLog['responded'] == 'نعم' ? 'نعم' : 'لا';
+    }
+    if (item['attended'] != 'نعم' && item['attended'] != 'لا') {
+      item['attended'] = parentLog['attended'] == 'نعم' ? 'نعم' : 'لا';
+    }
+    if (item['resolved'] != 'نعم' && item['resolved'] != 'لا') {
+      item['resolved'] = parentLog['resolved'] == 'نعم' ? 'نعم' : 'لا';
+    }
+  }
+
+  void _recalcLogSummaryFromHistory(Map<String, dynamic> log) {
+    final rawHist = log['history'];
+    if (rawHist is! List || rawHist.isEmpty) return;
+    final maps = rawHist.whereType<Map>().toList();
+    if (maps.isEmpty) return;
+    final last = maps.last;
+    log['responded'] = last['responded'] == 'نعم' ? 'نعم' : 'لا';
+    log['attended'] = last['attended'] == 'نعم' ? 'نعم' : 'لا';
+    log['resolved'] = last['resolved'] == 'نعم' ? 'نعم' : 'لا';
+    log['notifications_count'] = maps.length;
+  }
+
+  /// جلب جميع ملاحظات الأساتذة الخاصة بتلميذ من أرشيف الأساتذة (محلي + سحابي) والملف الإحصائي الشامل
+  Future<List<String>> _loadTeacherNotesForStudent(
+      Map<String, dynamic> student,
+      ) async {
+    final stCode = (student['code'] ?? '').toString().trim().toUpperCase();
+    final stNameNorm = _normSearchAr((student['name'] ?? student['full_name'] ?? '').toString());
+    if (stCode.isEmpty && stNameNorm.isEmpty) return [];
+
+    final prefs = await SharedPreferences.getInstance();
+    final Map<String, Map<String, dynamic>> tLogs = {};
+
+    for (final key in prefs.getKeys()) {
+      if (key.contains('teacher_logs')) {
+        try {
+          final raw = prefs.getString(key);
+          if (raw != null && raw.isNotEmpty) {
+            final decoded = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+            decoded.forEach((k, v) {
+              if (v is Map) tLogs[k] = Map<String, dynamic>.from(v);
+            });
+          }
+        } catch (_) {}
+      }
+    }
+
+    if (_schoolCode.isNotEmpty && _schoolCode != 'XYZ') {
+      try {
+        final snap = await FirebaseFirestore.instance
+            .collection('schools')
+            .doc(_schoolCode)
+            .collection('teacher_archive')
+            .get()
+            .timeout(const Duration(seconds: 4));
+        for (final doc in snap.docs) {
+          tLogs[doc.id] = Map<String, dynamic>.from(doc.data());
+        }
+      } catch (_) {}
+    }
+
+    final allTeachers =
+    generateTeachersPortalData(globalTimetableRows, globalProfsRows);
+    final Map<String, String> codeToSubject = {};
+    for (final t in allTeachers) {
+      if (t is Map) {
+        final tc = (t['code'] ?? '').toString().trim();
+        final subj = (t['subject'] ?? '').toString().trim();
+        if (tc.isNotEmpty && subj.isNotEmpty && subj != 'غير محدد') {
+          codeToSubject[tc] = WeeklyAbsenceBridgeService._translateSubj(subj);
+        }
+      }
+    }
+
+    final List<String> formattedNotes = [];
+    final Set<String> seen = {};
+
+    void tryAddNote(String subjectRaw, String noteRaw) {
+      final cleanNote = noteRaw.trim();
+      if (cleanNote.isEmpty) return;
+      final cleanSubj = subjectRaw.trim().isNotEmpty && subjectRaw.trim() != 'غير محدد'
+          ? subjectRaw.trim()
+          : 'المادة';
+      final line = '(أستاذ $cleanSubj: $cleanNote)';
+      if (seen.add(line)) {
+        formattedNotes.add(line);
+      }
+    }
+
+    tLogs.forEach((tCode, log) {
+      final subject = codeToSubject[tCode] ?? 'المادة';
+      final hist = log['history'];
+      if (hist is List) {
+        for (final rawItem in hist) {
+          if (rawItem is! Map) continue;
+          final details = (rawItem['details'] ?? '').toString();
+          final reply = (rawItem['reply_details'] ?? '').toString().trim();
+          final blobNorm = _normSearchAr(details);
+          final mentionsStudent = (stCode.isNotEmpty &&
+              details.toUpperCase().contains(stCode)) ||
+              (stNameNorm.length >= 4 && blobNorm.contains(stNameNorm));
+          if (!mentionsStudent) continue;
+          if (reply.isNotEmpty) {
+            tryAddNote(subject, reply);
+          } else if (details.trim().isNotEmpty) {
+            tryAddNote(subject, details.trim());
+          }
+        }
+      }
+    });
+
+    try {
+      final compEntries = await ShardedArchiveService.getAllArchivedEntries(
+        category: ShardedArchiveService.catComprehensive,
+        syncCloud: false,
+      ) as List;
+      for (final raw in compEntries) {
+        if (raw is! Map) continue;
+        final portal = (raw['portal'] ?? '').toString();
+        final mCode = (raw['massar_code'] ?? '').toString().trim().toUpperCase();
+        final msg = (raw['message'] ?? '').toString();
+        final isTeacherSource =
+            portal.contains('الأساتذة') || portal.contains('الاساتذة');
+        if (!isTeacherSource) continue;
+        final match = (stCode.isNotEmpty && mCode == stCode) ||
+            (stCode.isNotEmpty && msg.toUpperCase().contains(stCode)) ||
+            (stNameNorm.length >= 4 && _normSearchAr(msg).contains(stNameNorm));
+        if (match) {
+          final extra = raw['extra'] is Map ? raw['extra'] as Map : {};
+          final subj = (extra['subject'] ?? 'المادة').toString();
+          final noteTxt = (extra['reply_details'] ?? msg).toString();
+          tryAddNote(subj, noteTxt);
+        }
+      }
+    } catch (_) {}
+
+    return formattedNotes;
+  }
+
+  String _cleanPhoneForCallOrSms(String raw) => toLocalMoroccanPhone(raw);
+
+  String _cleanPhoneForWhatsApp(String raw) => normalizeMoroccanPhone(raw);
+
+  Future<bool> _launchExternalFast(Uri primaryUri, {Uri? fallbackUri, String? errorText}) async {
     try {
       bool launched = await launchUrl(primaryUri, mode: LaunchMode.externalApplication);
       if (!launched && fallbackUri != null) {
         launched = await launchUrl(fallbackUri, mode: LaunchMode.externalApplication);
       }
-      if (!launched) {
-        await launchUrl(primaryUri, mode: LaunchMode.platformDefault);
+      if (!launched && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(errorText ?? '⚠️ تعذر فتح التطبيق المطلوب'),
+            backgroundColor: Colors.red,
+          ),
+        );
       }
+      return launched;
     } catch (e) {
       if (fallbackUri != null) {
         try {
-          await launchUrl(fallbackUri, mode: LaunchMode.externalApplication);
-          return;
+          final fallbackOk = await launchUrl(fallbackUri, mode: LaunchMode.externalApplication);
+          if (fallbackOk) return true;
         } catch (_) {}
       }
-      if (mounted && errorText != null) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(errorText)));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(errorText ?? '⚠️ تعذر فتح التطبيق المطلوب: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
       }
+      return false;
     }
   }
 
@@ -3279,7 +4288,9 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
   Future<void> _initializeDeviceInfoAndData() async {
     await _loadSavedDataFromCloudAndLocal();
     _listenToCloudRealtimeChanges();
-    FirebaseFirestore.instance
+    _studentArchiveSubscription?.cancel();
+    if (_schoolCode.isEmpty) return;
+    _studentArchiveSubscription = FirebaseFirestore.instance
         .collection('schools')
         .doc(_schoolCode)
         .collection('student_archive')
@@ -3329,6 +4340,7 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
     _copyHoldTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _schoolDocSubscription?.cancel();
+    _studentArchiveSubscription?.cancel();
     _searchController.dispose();
     super.dispose();
   }
@@ -3358,26 +4370,46 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
   }) async {
     if (studentCode.isEmpty) return;
     var log = _getStudentLog(studentCode);
-    log['notifications_count'] = (log['notifications_count'] ?? 0) + 1;
-    log['communication_type'] = communicationType;
-    log['last_violation'] = messageContent;
-    log['archive_category'] = category;
-    log['violation_count'] = (log['violation_count'] ?? 0) + 1;
+    final now = DateTime.now();
+    final String currentDate = DateFormat('yyyy-MM-dd').format(now);
+    final String currentStamp = DateFormat('yyyy-MM-dd HH:mm').format(now);
+    final String notifId = _generateNotificationId(studentCode);
 
     List<dynamic> history = List<dynamic>.from(log['history'] ?? []);
-    String currentDate = DateFormat('yyyy-MM-dd').format(DateTime.now());
+    final bool isDupSameDay = history.any((h) =>
+    h is Map &&
+        (h['date'] ?? '').toString().startsWith(currentDate) &&
+        (h['violation'] ?? '').toString().trim() == messageContent.trim() &&
+        (h['communication_type'] ?? '') == communicationType);
+
     String existingFirst = (log['first_author'] ?? log['author'] ?? '').toString().trim();
     String firstAuthor = (existingFirst.isNotEmpty && existingFirst != 'الإدارة')
         ? existingFirst
         : _currentAdminName;
 
-    history.add({
-      'date': currentDate,
-      'category': category,
-      'violation': messageContent,
-      'author': firstAuthor,
-    });
-    log['history'] = history;
+    if (!isDupSameDay) {
+      history.add({
+        'notification_id': notifId,
+        'date': currentDate,
+        'sent_at': currentStamp,
+        'category': category,
+        'violation': messageContent,
+        'communication_type': communicationType,
+        'author': firstAuthor,
+        'responded': 'لا',
+        'attended': 'لا',
+        'resolved': 'لا',
+      });
+      log['history'] = history;
+      log['notifications_count'] = history.length;
+      log['violation_count'] = history.length;
+      _selectedTrackingNotifId = notifId;
+    }
+
+    log['communication_type'] = communicationType;
+    log['last_violation'] = messageContent;
+    log['last_sent_date'] = currentStamp;
+    log['archive_category'] = category;
     log['first_author'] = firstAuthor;
     log['author'] = firstAuthor;
 
@@ -3396,46 +4428,97 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
   }
 
 
-// 🟢 دالة معالجة وإرسال رسائل الغياب اليومي الموحدة + التسجيل في الأرشيف
   Future<void> _processDailyAbsenceSms(List<dynamic> selectedStudents) async {
     Set<String> uniquePhones = {};
-    String message = 'السلام عليكم، نخبركم بتسجيل غياب ابنكم/ابنتكم عن الحصص الدراسية لهذا اليوم. المرجو تبرير الغياب لتفادي الإجراءات الإدارية.';
+    final String genericMessage =
+        'السلام عليكم، نخبركم بتسجيل غياب ابنكم/ابنتكم عن الحصص الدراسية لهذا اليوم. المرجو تبرير الغياب لتفادي الإجراءات الإدارية.';
 
     for (var student in selectedStudents) {
-      String tuteur = (student['tuteur_phone'] ?? '').toString().replaceAll(RegExp(r'\D'), '');
-      String father = (student['father_phone'] ?? '').toString().replaceAll(RegExp(r'\D'), '');
-      String mother = (student['mother_phone'] ?? '').toString().replaceAll(RegExp(r'\D'), '');
+      final st = Map<String, dynamic>.from(student as Map);
+      final String tuteur = _cleanPhoneForCallOrSms((st['tuteur_phone'] ?? '').toString());
+      final String father = _cleanPhoneForCallOrSms((st['father_phone'] ?? '').toString());
+      final String mother = _cleanPhoneForCallOrSms((st['mother_phone'] ?? '').toString());
 
       bool hasValidPhone = false;
-      if (tuteur.isNotEmpty && tuteur.length >= 9) { uniquePhones.add(tuteur); hasValidPhone = true; }
-      if (father.isNotEmpty && father.length >= 9) { uniquePhones.add(father); hasValidPhone = true; }
-      if (mother.isNotEmpty && mother.length >= 9) { uniquePhones.add(mother); hasValidPhone = true; }
+      if (tuteur.length >= 9) { uniquePhones.add(tuteur); hasValidPhone = true; }
+      if (father.length >= 9) { uniquePhones.add(father); hasValidPhone = true; }
+      if (mother.length >= 9) { uniquePhones.add(mother); hasValidPhone = true; }
 
-      // تسجيل التلميذ في ملف الغياب بالأرشيف الإداري
       if (hasValidPhone) {
+        final bool isFem = _isStudentFemale(st);
+        final String stWord = isFem ? 'التلميذة' : 'التلميذ';
+        final String childWord = isFem ? 'ابنتكم' : 'ابنكم';
+        final String personalMsg =
+            'السلام عليكم، نخبركم بتسجيل غياب $childWord $stWord (${st['name']}) عن الحصص الدراسية لهذا اليوم. المرجو تبرير الغياب لتفادي الإجراءات الإدارية.';
         await _recordNotificationInArchive(
-          studentCode: (student['code'] ?? '').toString(),
-          messageContent: message,
-          category: 'ملف الغياب و التاخر المتكرر',
+          studentCode: (st['code'] ?? '').toString(),
+          messageContent: personalMsg,
+          category: 'ملف الغياب والتأخر المتكرر',
           communicationType: 'SMS الغياب اليومي 📱',
         );
       }
     }
 
     List<String> finalPhonesList = uniquePhones.toList();
-
     if (finalPhonesList.isEmpty) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('⚠️ لم يتم العثور على أرقام هواتف صالحة للتلاميذ المحددين')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('⚠️ لم يتم العثور على أرقام هواتف صالحة للتلاميذ المحددين')),
+        );
       }
       return;
     }
 
-    List<dynamic> recipientsForBulk = finalPhonesList.map((phone) => {'phone': phone}).toList();
-    _sendBulkSmsMessage(recipientsForBulk, message);
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('✅ تم تجهيز الإشعار لـ ${finalPhonesList.length} رقم هاتف وتسجيله بالأرشيف')));
+    String sep = (!kIsWeb && Platform.isIOS) ? ',' : ';';
+    final bool launched = await _launchSmsOrCopyFallback(
+      finalPhonesList.join(sep),
+      genericMessage,
+      errorText: '❌ تعذر فتح تطبيق الرسائل SMS لإشعار الغياب اليومي',
+    );
+    if (launched && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('✅ تم تجهيز إشعار الغياب لـ ${finalPhonesList.length} رقم هاتف وتسجيله بالأرشيف'),
+          backgroundColor: Colors.green,
+        ),
+      );
     }
+  }
+
+  Future<void> _processDailyAbsenceWhatsApp(List<dynamic> selectedStudents) async {
+    final List<dynamic> recipients = [];
+    for (final rawSt in selectedStudents) {
+      final st = Map<String, dynamic>.from(rawSt as Map);
+      String rawPhone = (st['tuteur_phone'] ?? '').toString();
+      if (normalizeMoroccanPhone(rawPhone).length < 9) {
+        rawPhone = (st['father_phone'] ?? '').toString();
+      }
+      if (normalizeMoroccanPhone(rawPhone).length < 9) {
+        rawPhone = (st['mother_phone'] ?? '').toString();
+      }
+      if (normalizeMoroccanPhone(rawPhone).length < 9) continue;
+      recipients.add({
+        'phone': rawPhone,
+        'name': (st['name'] ?? '').toString(),
+        'code': (st['code'] ?? '').toString(),
+        'gender': _isStudentFemale(st) ? 'أنثى' : 'ذكر',
+      });
+    }
+    if (recipients.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('⚠️ لا توجد أرقام واتساب صالحة للتلاميذ المحددين')),
+        );
+      }
+      return;
+    }
+    const template =
+        r'السلام عليكم، نخبركم بتسجيل غياب $son ($studentName) عن الحصص الدراسية لهذا اليوم. المرجو تبرير الغياب لتفادي الإجراءات الإدارية.';
+    await _startBatchWhatsAppSendingWithCustomMessage(
+      recipients,
+      template,
+      category: 'ملف الغياب والتأخر المتكرر',
+    );
   }
 
   // 🟢 نافذة اختيار التلاميذ الغائبين (نسخة مطورة من الموجهون للإدارة)
@@ -3583,19 +4666,41 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
                 ),
               ),
               actions: [
-                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء', style: TextStyle(color: Colors.grey))),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('إلغاء', style: TextStyle(color: Colors.grey)),
+                ),
                 ElevatedButton.icon(
                   onPressed: () {
                     if (selectedStudents.isEmpty) {
-                      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('⚠️ يرجى تحديد تلميذ واحد على الأقل')));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('⚠️ يرجى تحديد تلميذ واحد على الأقل')),
+                      );
                       return;
                     }
                     Navigator.pop(ctx);
                     _processDailyAbsenceSms(selectedStudents);
                   },
                   icon: const Icon(Icons.sms, size: 14, color: Colors.white),
-                  label: Text('تجهيز SMS (${selectedStudents.length})', style: const TextStyle(color: Colors.white)),
-                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF15803D)),
+                  label: Text('SMS (${selectedStudents.length})',
+                      style: const TextStyle(color: Colors.white, fontSize: 11.5)),
+                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0284C7)),
+                ),
+                ElevatedButton.icon(
+                  onPressed: () {
+                    if (selectedStudents.isEmpty) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('⚠️ يرجى تحديد تلميذ واحد على الأقل')),
+                      );
+                      return;
+                    }
+                    Navigator.pop(ctx);
+                    _processDailyAbsenceWhatsApp(selectedStudents);
+                  },
+                  icon: const Icon(Icons.chat, size: 14, color: Colors.white),
+                  label: Text('واتساب (${selectedStudents.length})',
+                      style: const TextStyle(color: Colors.white, fontSize: 11.5)),
+                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF25D366)),
                 ),
               ],
             ),
@@ -3607,13 +4712,118 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
 
 
 
+  String _examNumberToArabicLabel(int examNumber) {
+    const names = {
+      1: 'الفرض الأول',
+      2: 'الفرض الثاني',
+      3: 'الفرض الثالث',
+      4: 'الفرض الرابع',
+      5: 'الفرض الخامس',
+      6: 'الفرض السادس',
+    };
+    return names[examNumber] ?? 'الفرض $examNumber';
+  }
+
+  List<int> _getAvailableExamsForClassAndSubject(String? className, String? subject) {
+    final Set<int> exams = {};
+    final String clsNorm = (className ?? '').trim().toUpperCase();
+
+    for (final raw in globalNotesRows) {
+      if (raw is! Map) continue;
+      String noteClass = (raw['class'] ?? '').toString().trim().toUpperCase();
+      if (noteClass.isEmpty) {
+        final code = (raw['code'] ?? '').toString().trim().toUpperCase();
+        final st = globalStudentsData.firstWhere(
+              (s) => (s['code'] ?? '').toString().trim().toUpperCase() == code,
+          orElse: () => <String, dynamic>{},
+        );
+        if (st is Map && st.isNotEmpty) {
+          noteClass = (st['class'] ?? '').toString().trim().toUpperCase();
+        }
+      }
+      if (clsNorm.isNotEmpty && noteClass != clsNorm) continue;
+      if (subject != null && subject.isNotEmpty && !_areSubjectsMatching((raw['subject'] ?? '').toString(), subject)) {
+        continue;
+      }
+
+      if (raw['exam_scores'] is List) {
+        final List scores = raw['exam_scores'] as List;
+        for (int i = 0; i < scores.length; i++) {
+          if (scores[i].toString().trim().isNotEmpty) {
+            exams.add(i + 1);
+          }
+        }
+      }
+      final exNum = int.tryParse('${raw['exam_number'] ?? ''}');
+      if (exNum != null && exNum >= 1 && exNum <= 10) {
+        exams.add(exNum);
+      }
+    }
+
+    for (final rawM in globalSubjectModels) {
+      if (rawM is! Map) continue;
+      final mCls = (rawM['class'] ?? '').toString().trim().toUpperCase();
+      final mSubj = (rawM['subject'] ?? '').toString().trim();
+      if (clsNorm.isNotEmpty && mCls.isNotEmpty && mCls != clsNorm) continue;
+      if (subject != null && subject.isNotEmpty && !_areSubjectsMatching(mSubj, subject)) continue;
+      final nEx = int.tryParse('${rawM['num_exams'] ?? ''}') ?? 0;
+      for (int i = 1; i <= nEx && i <= 10; i++) {
+        exams.add(i);
+      }
+    }
+
+    if (exams.isEmpty) return const [1];
+    final sorted = exams.toList()..sort();
+    return sorted;
+  }
+
+  double? _getStudentExamGrade(String studentCode, String subject, int examNumber) {
+    final codeUp = studentCode.trim().toUpperCase();
+    for (final raw in globalNotesRows) {
+      if (raw is! Map) continue;
+      if ((raw['code'] ?? '').toString().trim().toUpperCase() != codeUp) continue;
+      if (!_areSubjectsMatching((raw['subject'] ?? '').toString(), subject)) continue;
+      if (raw['exam_scores'] is List) {
+        final List scores = raw['exam_scores'] as List;
+        if (examNumber - 1 >= 0 && examNumber - 1 < scores.length) {
+          final valStr = scores[examNumber - 1].toString().trim().replaceAll(',', '.');
+          final parsed = double.tryParse(valStr);
+          if (parsed != null) return parsed;
+        }
+      }
+    }
+    for (final raw in globalNotesRows) {
+      if (raw is! Map) continue;
+      if ((raw['code'] ?? '').toString().trim().toUpperCase() != codeUp) continue;
+      if (!_areSubjectsMatching((raw['subject'] ?? '').toString(), subject)) continue;
+      final rowExam = int.tryParse('${raw['exam_number'] ?? 1}') ?? 1;
+      if (rowExam == examNumber) {
+        final valStr = (raw['note'] ?? '').toString().trim().replaceAll(',', '.');
+        final parsed = double.tryParse(valStr);
+        if (parsed != null) return parsed;
+      }
+    }
+    return null;
+  }
+
+  String _pickSingleValidPhone(Map<dynamic, dynamic> student) {
+    for (final key in ['tuteur_phone', 'father_phone', 'mother_phone']) {
+      final raw = (student[key] ?? '').toString().trim();
+      final extracted = extractPhoneNumbers(raw);
+      if (extracted.isNotEmpty) return extracted.first;
+      final cleaned = _cleanPhoneForCallOrSms(raw);
+      if (cleaned.length >= 9) return cleaned;
+    }
+    return '';
+  }
+
   Future<void> _startGradesSequentialQueue(
-    List<dynamic> students,
-    String className,
-    String subject,
-    bool isWhatsApp, {
-    int examNumber = 1,
-  }) async {
+      List<dynamic> students,
+      String className,
+      String subject,
+      bool isWhatsApp, {
+        int examNumber = 1,
+      }) async {
     String teacherName = '';
     String teacherPhone = '';
     for (var row in globalTimetableRows) {
@@ -3626,83 +4836,86 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
     }
     if (teacherName.isNotEmpty) {
       var prof = globalProfsRows.firstWhere(
-        (p) => (p['اسم الاستاذ'] ?? p['اسم الأستاذ'] ?? p['name'] ?? '').toString().trim() == teacherName,
+            (p) => (p['اسم الاستاذ'] ?? p['اسم الأستاذ'] ?? p['name'] ?? '').toString().trim() == teacherName,
         orElse: () => <String, dynamic>{},
       );
       if (prof.isNotEmpty) {
-        teacherPhone = (prof['رقم الهاتف'] ?? prof['phone'] ?? '').toString();
+        final rawTPhone = (prof['رقم الهاتف'] ?? prof['phone'] ?? '').toString();
+        final tExtracted = extractPhoneNumbers(rawTPhone);
+        teacherPhone = tExtracted.isNotEmpty ? tExtracted.first : _cleanPhoneForCallOrSms(rawTPhone);
       }
     }
 
-    final examLabel = examNumber == 2 ? 'الفرض الثاني' : 'الفرض الأول';
+    final examLabel = _examNumberToArabicLabel(examNumber);
+    int sentCount = 0;
+    int skippedNoGrade = 0;
+    int skippedNoPhone = 0;
 
     for (int i = 0; i < students.length; i++) {
       var student = students[i];
       String studentCode = (student['code'] ?? '').toString();
       String name = (student['name'] ?? '').toString();
-      final String genderStr = (student['gender'] ?? '').toString().trim();
-      final bool isFem = genderStr.contains('أنثى') || genderStr.contains('انثى') || genderStr.toUpperCase() == 'F';
+      final bool isFem = _isStudentFemale(student);
       final String stLabel = isFem ? 'التلميذة' : 'التلميذ';
       final String gotVerb = isFem ? 'حصلت' : 'حصل';
       final String hisHer = isFem ? 'ها' : 'ه';
 
-      var noteData = globalNotesRows.firstWhere(
-        (n) =>
-            n['code'] == studentCode &&
-            (n['subject'] ?? '').toString().trim() == subject &&
-            (int.tryParse('${n['exam_number'] ?? 1}') ?? 1) == examNumber,
-        orElse: () => globalNotesRows.firstWhere(
-          (n) => n['code'] == studentCode && (n['subject'] ?? '').toString().trim() == subject,
-          orElse: () => <String, dynamic>{},
-        ),
-      );
+      final double? grade = _getStudentExamGrade(studentCode, subject, examNumber);
+      if (grade == null) {
+        skippedNoGrade++;
+        continue;
+      }
 
-      if (noteData.isEmpty) continue;
-
-      double? grade = double.tryParse(noteData['note'].toString().replaceAll(',', '.'));
-      if (grade == null) continue;
+      String formattedGrade = grade == grade.roundToDouble()
+          ? grade.toInt().toString()
+          : grade.toStringAsFixed(2).replaceAll(RegExp(r'\.?0+$'), '');
 
       String msg = '';
       if (grade == 0) {
         msg = 'السلام عليكم، نخبركم بأسف أن $stLabel ($name) قد $gotVerb على نقطة 0 في $examLabel لمادة ($subject). المرجو الحضور للمؤسسة لمعرفة الأسباب ومتابعة الأمر بجدية.';
       } else if (grade > 0 && grade < 10) {
-        msg = 'السلام عليكم، نخبركم أن $stLabel ($name) $gotVerb على نقطة $grade في $examLabel لمادة ($subject). المرجو مراقبة مسار$hisHer الدراسي ومواكبت$hisHer في المنزل لبذل المزيد من الجهد وتحسين مستوا$hisHer.';
+        msg = 'السلام عليكم، نخبركم أن $stLabel ($name) $gotVerb على نقطة $formattedGrade في $examLabel لمادة ($subject). المرجو مراقبة مسار$hisHer الدراسي ومواكبت$hisHer في المنزل لبذل المزيد من الجهد وتحسين مستوا$hisHer.';
       } else if (grade > 18) {
-        msg = 'السلام عليكم، نهنئكم بحصول $stLabel ($name) على نقطة $grade في $examLabel لمادة ($subject). نحن فخورون بهذا المستوى المتميز، ونتمنى ل$hisHer المزيد من التألق والنجاح المستمر.';
+        msg = 'السلام عليكم، نهنئكم بحصول $stLabel ($name) على نقطة $formattedGrade في $examLabel لمادة ($subject). نحن فخورون بهذا المستوى المتميز، ونتمنى ل$hisHer المزيد من التألق والنجاح المستمر.';
       } else {
-        msg = 'السلام عليكم، نخبركم أن $stLabel ($name) $gotVerb على نقطة $grade في $examLabel لمادة ($subject). نشكركم على تتبعكم المستمر لمسار$hisHer الدراسي.';
+        msg = 'السلام عليكم، نخبركم أن $stLabel ($name) $gotVerb على نقطة $formattedGrade في $examLabel لمادة ($subject). نشكركم على تتبعكم المستمر لمسار$hisHer الدراسي.';
       }
 
-      String rawParentPhone = (student['tuteur_phone'] ?? '').toString();
-      if (rawParentPhone.replaceAll(RegExp(r'\D'), '').length < 9) {
-        rawParentPhone = (student['father_phone'] ?? '').toString();
-      }
-      if (rawParentPhone.replaceAll(RegExp(r'\D'), '').length < 9) {
-        rawParentPhone = (student['mother_phone'] ?? '').toString();
+      final String rawParentPhone = _pickSingleValidPhone(student as Map);
+      final String waPhone = normalizeMoroccanPhone(rawParentPhone);
+      final String smsPhone = toLocalMoroccanPhone(rawParentPhone);
+
+      if (waPhone.length < 9 || smsPhone.length < 9) {
+        skippedNoPhone++;
+        continue;
       }
 
-      final String waPhone = _cleanPhoneForWhatsApp(rawParentPhone);
-      final String smsPhone = _cleanPhoneForCallOrSms(rawParentPhone);
+      await _recordNotificationInArchive(
+        studentCode: studentCode,
+        messageContent: msg,
+        category: 'تقارير التتبع والمردودية',
+        communicationType: isWhatsApp ? 'واتساب (نقط) 🟢' : 'SMS (نقط) 📱',
+      );
 
-      if (waPhone.length >= 9) {
-        await _recordNotificationInArchive(
-          studentCode: studentCode,
-          messageContent: msg,
-          category: 'تقارير التتبع والمردودية',
-          communicationType: isWhatsApp ? 'واتساب (نقط) 🟢' : 'SMS (نقط) 📱',
+      final bool opened;
+      if (isWhatsApp) {
+        final uri = Uri.parse('https://wa.me/$waPhone?text=${Uri.encodeComponent(msg)}');
+        final fallback = Uri.parse('whatsapp://send?phone=$waPhone&text=${Uri.encodeComponent(msg)}');
+        opened = await _launchExternalFast(
+          uri,
+          fallbackUri: fallback,
+          errorText: '⚠️ تعذر فتح واتساب للرقم $smsPhone',
         );
-
-        if (isWhatsApp) {
-          final uri = Uri.parse('https://wa.me/$waPhone?text=${Uri.encodeComponent(msg)}');
-          await _launchExternalFast(uri, errorText: '⚠️ تعذر فتح واتساب للرقم $smsPhone');
-        } else {
-          final uri = Uri(scheme: 'sms', path: smsPhone, queryParameters: {'body': msg});
-          await _launchExternalFast(uri, errorText: '⚠️ تعذر فتح تطبيق الرسائل SMS للرقم $smsPhone');
-        }
+      } else {
+        opened = await _launchSmsOrCopyFallback(
+          smsPhone,
+          msg,
+          errorText: '⚠️ تعذر فتح تطبيق الرسائل SMS للرقم $smsPhone',
+        );
       }
+      if (opened) sentCount++;
 
-      // إذا كانت النقطة 0، نرسل تقرير الصفر للأستاذ عبر نافذة منفصلة لضمان فتح الواتساب
-      if (grade == 0 && teacherPhone.isNotEmpty && teacherPhone != 'غير متوفر') {
+      if (grade == 0 && teacherPhone.length >= 9) {
         if (!mounted) break;
         bool? continueTeacher = await showDialog<bool>(
           context: context,
@@ -3718,7 +4931,7 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
                   Text('إرسال تقرير الصفر للأستاذ', style: TextStyle(color: Color(0xFFEF4444), fontSize: 15)),
                 ],
               ),
-              content: Text('التلميذ ($name) حصل على 0.\nاضغط "إرسال للأستاذ" لتوجيه إشعار إعداد تقرير الصفر للأستاذ $teacherName.', style: const TextStyle(color: Colors.white, fontSize: 13, height: 1.5)),
+              content: Text('التلميذ(ة) ($name) حصل(ت) على 0.\nاضغط "إرسال للأستاذ" لتوجيه إشعار إعداد تقرير الصفر للأستاذ $teacherName.', style: const TextStyle(color: Colors.white, fontSize: 13, height: 1.5)),
               actions: [
                 TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('تخطي', style: TextStyle(color: Colors.grey))),
                 ElevatedButton.icon(
@@ -3733,8 +4946,8 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
         );
 
         if (continueTeacher == true) {
-          final String waT = _cleanPhoneForWhatsApp(teacherPhone);
-          final String smsT = _cleanPhoneForCallOrSms(teacherPhone);
+          final String waT = normalizeMoroccanPhone(teacherPhone);
+          final String smsT = toLocalMoroccanPhone(teacherPhone);
           if (waT.length >= 9) {
             String teacherMsg = 'السلام عليكم الأستاذ(ة) المحترم(ة) $teacherName، المرجو إعداد تقرير النقطة صفر (0) الخاص بالتلميذ(ة) $name في قسم $className مادة $subject ($examLabel)، وذلك لإرفاقه مع أوراق تحرير الفروض. شكراً لتعاونكم.';
             await _saveTeacherLogFromParentsPortal(
@@ -3744,15 +4957,25 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
               isWhatsApp ? 'واتساب 🟢' : 'SMS 📱',
             );
 
-            final Uri tUri = isWhatsApp
-                ? Uri.parse('https://wa.me/$waT?text=${Uri.encodeComponent(teacherMsg)}')
-                : Uri(scheme: 'sms', path: smsT, queryParameters: {'body': teacherMsg});
-            await _launchExternalFast(tUri);
+            if (isWhatsApp) {
+              final Uri tUri = Uri.parse('https://wa.me/$waT?text=${Uri.encodeComponent(teacherMsg)}');
+              final Uri tFallback = Uri.parse('whatsapp://send?phone=$waT&text=${Uri.encodeComponent(teacherMsg)}');
+              await _launchExternalFast(
+                tUri,
+                fallbackUri: tFallback,
+                errorText: '⚠️ تعذر فتح واتساب للأستاذ(ة) $teacherName ($smsT)',
+              );
+            } else {
+              await _launchSmsOrCopyFallback(
+                smsT,
+                teacherMsg,
+                errorText: '⚠️ تعذر فتح SMS للأستاذ(ة) $teacherName ($smsT)',
+              );
+            }
           }
         }
       }
 
-      // الانتقال للمستلم الموالي في الطابور التتابعي
       if (i < students.length - 1) {
         if (!mounted) break;
         bool? continueBatch = await showDialog<bool>(
@@ -3769,7 +4992,7 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
                   Text('الطابور التتابعي لإشعار النقط', style: TextStyle(color: Color(0xFFFDE047), fontSize: 15)),
                 ],
               ),
-              content: Text('تم توجيه رسالة نقطة ($grade) لولي أمر ($name).\n\nالتقدم: (${i + 1} من ${students.length})\n\nاضغط "التالي" للمستلم الموالي.', style: const TextStyle(color: Colors.white, fontSize: 13, height: 1.5)),
+              content: Text('تم توجيه رسالة نقطة ($formattedGrade) في $examLabel لولي أمر ($name).\n\nالتقدم: (${i + 1} من ${students.length})\n\nاضغط "التالي" للمستلم الموالي.', style: const TextStyle(color: Colors.white, fontSize: 13, height: 1.5)),
               actions: [
                 TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إيقاف', style: TextStyle(color: Colors.red))),
                 ElevatedButton.icon(
@@ -3785,7 +5008,18 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
         if (continueBatch != true) break;
       }
     }
-    if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('✅ تم الانتهاء من إرسال إشعارات النقط بنجاح!')));
+    if (mounted) {
+      final summary = '✅ تم توجيه $sentCount إشعار ($examLabel)'
+          '${skippedNoGrade > 0 ? ' | بدون نقطة: $skippedNoGrade' : ''}'
+          '${skippedNoPhone > 0 ? ' | بدون هاتف: $skippedNoPhone' : ''}';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(summary),
+          backgroundColor: sentCount > 0 ? Colors.green : Colors.orange,
+          duration: const Duration(seconds: 4),
+        ),
+      );
+    }
   }
 
   void _showGradesNotificationSelectionDialog(BuildContext context) {
@@ -3803,8 +5037,16 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
     String? selectedSubject;
     int selectedExamNumber = 1;
     List<String> availableSubjects = [];
+    List<int> availableExams = [1];
     List<dynamic> classStudents = [];
     List<dynamic> localSearchList = [];
+
+    void updateExams() {
+      availableExams = _getAvailableExamsForClassAndSubject(selectedClass, selectedSubject);
+      if (!availableExams.contains(selectedExamNumber)) {
+        selectedExamNumber = availableExams.first;
+      }
+    }
 
     void updateSubjects() {
       if (selectedClass != null) {
@@ -3821,12 +5063,14 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
             .map((n) => (n['subject'] ?? '').toString().trim())
             .where((s) => s.isNotEmpty)
             .toSet()
-            .toList()..sort();
+            .toList()
+          ..sort();
         selectedSubject = availableSubjects.isNotEmpty ? availableSubjects.first : null;
       } else {
         availableSubjects = [];
         selectedSubject = null;
       }
+      updateExams();
     }
 
     void updateClassList() {
@@ -3854,15 +5098,16 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
               backgroundColor: const Color(0xFF1F2937),
               title: const Text('📊 إشعار النقط الفردي والذكي', style: TextStyle(color: Color(0xFF8B5CF6), fontSize: 15, fontWeight: FontWeight.bold)),
               content: SizedBox(
-                width: 450,
-                height: 500,
+                width: 480,
+                height: 520,
                 child: Column(
                   children: [
                     Row(
                       children: [
                         Expanded(
+                          flex: 3,
                           child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
                             decoration: BoxDecoration(
                               color: const Color(0xFF111827),
                               borderRadius: BorderRadius.circular(8),
@@ -3873,9 +5118,11 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
                                 value: selectedClass,
                                 dropdownColor: const Color(0xFF1F2937),
                                 isExpanded: true,
-                                icon: const Icon(Icons.class_, color: Color(0xFF38BDF8), size: 16),
-                                style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
-                                items: allClasses.map((cls) => DropdownMenuItem(value: cls, child: Text(cls))).toList(),
+                                icon: const Icon(Icons.class_, color: Color(0xFF38BDF8), size: 17),
+                                style: const TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.bold),
+                                items: allClasses
+                                    .map((cls) => DropdownMenuItem(value: cls, child: Text(cls, overflow: TextOverflow.ellipsis)))
+                                    .toList(),
                                 onChanged: (val) {
                                   setDialogState(() {
                                     selectedClass = val;
@@ -3893,36 +5140,7 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
                         Expanded(
                           flex: 2,
                           child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF111827),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: const Color(0xFF374151)),
-                            ),
-                            child: DropdownButtonHideUnderline(
-                              child: DropdownButton<String>(
-                                value: selectedSubject,
-                                hint: const Text('اختر المادة', style: TextStyle(color: Colors.grey, fontSize: 11)),
-                                dropdownColor: const Color(0xFF1F2937),
-                                isExpanded: true,
-                                icon: const Icon(Icons.book, color: Color(0xFFF59E0B), size: 16),
-                                style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
-                                items: availableSubjects.map((subj) => DropdownMenuItem(value: subj, child: Text(subj))).toList(),
-                                onChanged: (val) {
-                                  setDialogState(() {
-                                    selectedSubject = val;
-                                    selectedStudents.clear();
-                                  });
-                                },
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          flex: 1,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
                             decoration: BoxDecoration(
                               color: const Color(0xFF111827),
                               borderRadius: BorderRadius.circular(8),
@@ -3930,17 +5148,17 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
                             ),
                             child: DropdownButtonHideUnderline(
                               child: DropdownButton<int>(
-                                value: selectedExamNumber,
+                                value: availableExams.contains(selectedExamNumber) ? selectedExamNumber : availableExams.first,
                                 dropdownColor: const Color(0xFF1F2937),
                                 isExpanded: true,
-                                style: const TextStyle(color: Color(0xFFFDE047), fontSize: 11.5, fontWeight: FontWeight.bold),
-                                items: const [
-                                  DropdownMenuItem(value: 1, child: Text('الفرض 1')),
-                                  DropdownMenuItem(value: 2, child: Text('الفرض 2')),
-                                ],
+                                icon: const Icon(Icons.format_list_numbered, color: Color(0xFFFDE047), size: 17),
+                                style: const TextStyle(color: Color(0xFFFDE047), fontSize: 12, fontWeight: FontWeight.bold),
+                                items: availableExams
+                                    .map((ex) => DropdownMenuItem<int>(value: ex, child: Text('الفرض $ex', overflow: TextOverflow.ellipsis)))
+                                    .toList(),
                                 onChanged: (v) {
                                   setDialogState(() {
-                                    selectedExamNumber = v ?? 1;
+                                    selectedExamNumber = v ?? availableExams.first;
                                   });
                                 },
                               ),
@@ -3948,6 +5166,35 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
                           ),
                         ),
                       ],
+                    ),
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF111827),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: const Color(0xFF374151)),
+                      ),
+                      child: DropdownButtonHideUnderline(
+                        child: DropdownButton<String>(
+                          value: selectedSubject,
+                          hint: const Text('اختر المادة الدراسية', style: TextStyle(color: Colors.grey, fontSize: 12)),
+                          dropdownColor: const Color(0xFF1F2937),
+                          isExpanded: true,
+                          icon: const Icon(Icons.book, color: Color(0xFFF59E0B), size: 17),
+                          style: const TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.bold),
+                          items: availableSubjects
+                              .map((subj) => DropdownMenuItem(value: subj, child: Text(subj, overflow: TextOverflow.ellipsis)))
+                              .toList(),
+                          onChanged: (val) {
+                            setDialogState(() {
+                              selectedSubject = val;
+                              updateExams();
+                              selectedStudents.clear();
+                            });
+                          },
+                        ),
+                      ),
                     ),
                     const SizedBox(height: 8),
                     TextField(
@@ -4014,39 +5261,31 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
 
                           double? grade;
                           if (selectedSubject != null) {
-                            var noteData = globalNotesRows.firstWhere(
-                              (n) =>
-                                  n['code'] == student['code'] &&
-                                  (n['subject'] ?? '').toString().trim() == selectedSubject &&
-                                  (int.tryParse('${n['exam_number'] ?? 1}') ?? 1) == selectedExamNumber,
-                              orElse: () => globalNotesRows.firstWhere(
-                                (n) =>
-                                    n['code'] == student['code'] &&
-                                    (n['subject'] ?? '').toString().trim() == selectedSubject,
-                                orElse: () => <String, dynamic>{},
-                              ),
+                            grade = _getStudentExamGrade(
+                              (student['code'] ?? '').toString(),
+                              selectedSubject!,
+                              selectedExamNumber,
                             );
-                            if (noteData.isNotEmpty) {
-                              grade = double.tryParse(noteData['note'].toString().replaceAll(',', '.'));
-                            }
                           }
 
                           Color nameColor = Colors.white;
                           String gradeText = 'لم يتم المسك';
                           if (grade != null) {
-                            gradeText = grade.toString();
+                            gradeText = grade == grade.roundToDouble()
+                                ? grade.toInt().toString()
+                                : grade.toStringAsFixed(2).replaceAll(RegExp(r'\.?0+$'), '');
                             if (grade == 0) {
-                              nameColor = const Color(0xFFEF4444); // أحمر
+                              nameColor = const Color(0xFFEF4444);
                             } else if (grade > 0 && grade < 10) {
-                              nameColor = const Color(0xFFF97316); // برتقالي
+                              nameColor = const Color(0xFFF97316);
                             } else if (grade >= 10) {
-                              nameColor = const Color(0xFF10B981); // أخضر
+                              nameColor = const Color(0xFF10B981);
                             }
                           }
 
                           return CheckboxListTile(
                             title: Text('$originalIndex- ${student['name']}', style: TextStyle(color: nameColor, fontSize: 13, fontWeight: FontWeight.bold)),
-                            subtitle: Text('النقطة: $gradeText', style: const TextStyle(color: Colors.grey, fontSize: 11)),
+                            subtitle: Text('نقطة الفرض $selectedExamNumber: $gradeText', style: const TextStyle(color: Colors.grey, fontSize: 11)),
                             value: isChecked,
                             activeColor: const Color(0xFF8B5CF6),
                             onChanged: (bool? val) {
@@ -4112,150 +5351,327 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
 
 
   // ==========================================================
+  Future<void> _persistPendingMassarEditsEverywhere() async {
+    final prefs = await SharedPreferences.getInstance();
+    final storageKey = '${_schoolCode}_$_adminPhone';
+    if (globalPendingMassarEdits.isEmpty) {
+      await prefs.remove('saved_pending_massar_$storageKey');
+      await prefs.remove('saved_pending_massar_$_schoolCode');
+      await prefs.remove('backup_pending_massar_$_schoolCode');
+    } else {
+      final encoded = jsonEncode(globalPendingMassarEdits);
+      await prefs.setString('saved_pending_massar_$storageKey', encoded);
+      await prefs.setString('saved_pending_massar_$_schoolCode', encoded);
+      await prefs.setString('backup_pending_massar_$_schoolCode', encoded);
+    }
+
+    if (_schoolCode.isNotEmpty && _schoolCode != 'XYZ') {
+      try {
+        final schoolRef = FirebaseFirestore.instance.collection('schools').doc(_schoolCode);
+        await schoolRef.collection('archive').doc('pending_massar').set({
+          'items': globalPendingMassarEdits,
+          'updated_at': FieldValue.serverTimestamp(),
+        });
+        await schoolRef.set({
+          'pending_massar': globalPendingMassarEdits,
+          'updated_at': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
+      } catch (_) {}
+    }
+  }
+
   void _showPendingMassarEditsDialog() {
+    Widget copyPhoneChip(String label, String phone, Color accent) {
+      final hasVal = normalizeMoroccanPhone(phone).length >= 9;
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+        decoration: BoxDecoration(
+          color: hasVal ? accent.withValues(alpha: 0.14) : const Color(0xFF111827),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: hasVal ? accent.withValues(alpha: 0.5) : Colors.white12,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (!hasVal) ...[
+              const Icon(Icons.phone_disabled, size: 13, color: Colors.grey),
+              const SizedBox(width: 4),
+            ],
+            Text(
+              '$label: ',
+              style: TextStyle(
+                color: hasVal ? Colors.white : Colors.grey,
+                fontSize: 11,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            hasVal
+                ? SmartPhoneText(
+              phone: phone,
+              copyLabel: 'رقم $label',
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 11,
+                fontWeight: FontWeight.bold,
+              ),
+            )
+                : const Text(
+              '—',
+              style: TextStyle(
+                color: Colors.grey,
+                fontSize: 11,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (context, setStateDialog) {
+        builder: (dialogCtx, setStateDialog) {
           return Directionality(
             textDirection: TextDirection.rtl,
             child: AlertDialog(
-              backgroundColor: const Color(0xFF111827),
+              backgroundColor: const Color(0xFF0F172A),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+                side: const BorderSide(color: Color(0xFF334155)),
+              ),
+              titlePadding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
               title: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Text('📌 المعلقة بمسار (${globalPendingMassarEdits.length})', style: const TextStyle(color: Color(0xFFFDE047), fontSize: 15, fontWeight: FontWeight.bold)),
+                  Container(
+                    padding: const EdgeInsets.all(7),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFDE047).withValues(alpha: 0.15),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Icon(Icons.pending_actions,
+                        color: Color(0xFFFDE047), size: 22),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'التعديلات المعلقة بمسار (${globalPendingMassarEdits.length})',
+                          style: const TextStyle(
+                            color: Color(0xFFFDE047),
+                            fontSize: 15,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        const Text(
+                          'اضغط "تم التحديث في مسار" لحذف الإشعار نهائياً من الجهاز والسحابة',
+                          style: TextStyle(color: Colors.white60, fontSize: 10.5),
+                        ),
+                      ],
+                    ),
+                  ),
                   if (globalPendingMassarEdits.isNotEmpty)
                     IconButton(
-                      icon: const Icon(Icons.copy_all, color: Color(0xFF38BDF8), size: 20),
+                      icon: const Icon(Icons.copy_all, color: Color(0xFF38BDF8), size: 22),
                       tooltip: 'نسخ الكل',
                       onPressed: () {
-                        String textToCopy = globalPendingMassarEdits.map((e) => "مسار: ${e['code']} | ${e['name']} (${e['class']}) -> وصي: ${e['tuteur_phone']} | أب: ${e['father_phone']} | أم: ${e['mother_phone']}").join('\n');
+                        final textToCopy = globalPendingMassarEdits
+                            .map((e) =>
+                        'مسار: ${e['code']} | ${e['name']} (${e['class']}) → وصي: ${e['tuteur_phone']} | أب: ${e['father_phone']} | أم: ${e['mother_phone']}')
+                            .join('\n');
                         Clipboard.setData(ClipboardData(text: textToCopy));
-                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('✅ تم نسخ التعديلات للذاكرة')));
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('✅ تم نسخ جميع التعديلات إلى الحافظة'),
+                            backgroundColor: Colors.green,
+                          ),
+                        );
                       },
                     ),
                 ],
               ),
               content: SizedBox(
-                width: double.maxFinite,
-                height: 400,
+                width: 520,
+                height: 430,
                 child: globalPendingMassarEdits.isEmpty
-                    ? const Center(
-                  child: Text('✅ لا توجد تعديلات معلقة حالياً!\nجميع الأرقام المحدثة تم تحيينها في مسار.', style: TextStyle(color: Colors.grey, fontSize: 12), textAlign: TextAlign.center),
+                    ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: const [
+                      Icon(Icons.verified, color: Color(0xFF34D399), size: 52),
+                      SizedBox(height: 10),
+                      Text(
+                        'لا توجد تعديلات معلقة حالياً!',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 14,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      SizedBox(height: 4),
+                      Text(
+                        'جميع الأرقام المحدثة تم تحيينها في مسار بنجاح.',
+                        style: TextStyle(color: Colors.white60, fontSize: 12),
+                      ),
+                    ],
+                  ),
                 )
                     : ListView.builder(
                   itemCount: globalPendingMassarEdits.length,
                   itemBuilder: (c, index) {
-                    var edit = globalPendingMassarEdits[index];
-                    return Card(
-                      color: const Color(0xFF1F2937),
-                      margin: const EdgeInsets.symmetric(vertical: 4),
-                      child: Padding(
-                        padding: const EdgeInsets.all(10.0),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text(edit['name'] ?? '', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12)),
-                                Text(edit['class'] ?? '', style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 11)),
-                              ],
-                            ),
-                            const SizedBox(height: 4),
-                            InkWell(
-                              onTap: () {
-                                Clipboard.setData(ClipboardData(text: edit['code'] ?? ''));
-                                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('📋 تم نسخ رمز مسار')));
-                              },
-                              child: Text('رمز مسار: ${edit['code']} 📋 | 📅 ${edit['date']}', style: const TextStyle(color: Colors.grey, fontSize: 10)),
-                            ),
-                            const Divider(color: Color(0xFF374151), height: 12),
-                            InkWell(
-                              onTap: () {
-                                String phone = edit['tuteur_phone'] ?? '';
-                                if (phone.isNotEmpty && phone != 'غير متوفر') {
-                                  Clipboard.setData(ClipboardData(text: phone));
-                                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('📋 تم نسخ رقم الوصي')));
-                                }
-                              },
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(vertical: 2.0),
-                                child: Text('📞 الوصي: ${edit['tuteur_phone']} 📋', style: const TextStyle(color: Colors.white70, fontSize: 11)),
-                              ),
-                            ),
-                            InkWell(
-                              onTap: () {
-                                String phone = edit['father_phone'] ?? '';
-                                if (phone.isNotEmpty && phone != 'غير متوفر') {
-                                  Clipboard.setData(ClipboardData(text: phone));
-                                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('📋 تم نسخ رقم الأب')));
-                                }
-                              },
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(vertical: 2.0),
-                                child: Text('👨 الأب: ${edit['father_phone']} 📋', style: const TextStyle(color: Colors.white70, fontSize: 11)),
-                              ),
-                            ),
-                            InkWell(
-                              onTap: () {
-                                String phone = edit['mother_phone'] ?? '';
-                                if (phone.isNotEmpty && phone != 'غير متوفر') {
-                                  Clipboard.setData(ClipboardData(text: phone));
-                                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('📋 تم نسخ رقم الأم')));
-                                }
-                              },
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(vertical: 2.0),
-                                child: Text('👩 الأم: ${edit['mother_phone']} 📋', style: const TextStyle(color: Colors.white70, fontSize: 11)),
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            Align(
-                              alignment: Alignment.centerLeft,
-                              child: ElevatedButton.icon(
-                                onPressed: () async {
-                                  setStateDialog(() {
-                                    globalPendingMassarEdits.removeAt(index);
-                                  });
-                                  setState(() {});
-                                  // حذف نهائي محلياً وسحابياً حتى لا يعود للظهور بعد إعادة الدخول
-                                  final prefs = await SharedPreferences.getInstance();
-                                  final storageKey = '${_schoolCode}_$_adminPhone';
-                                  await prefs.setString(
-                                    'saved_pending_massar_$storageKey',
-                                    jsonEncode(globalPendingMassarEdits),
-                                  );
-                                  if (_schoolCode.isNotEmpty && _schoolCode != 'XYZ') {
-                                    try {
-                                      final schoolRef = FirebaseFirestore.instance
-                                          .collection('schools')
-                                          .doc(_schoolCode);
-                                      await schoolRef
-                                          .collection('archive')
-                                          .doc('pending_massar')
-                                          .set({
-                                        'items': globalPendingMassarEdits,
-                                        'updated_at': FieldValue.serverTimestamp(),
-                                      });
-                                      await schoolRef.set({
-                                        'pending_massar': globalPendingMassarEdits,
-                                        'updated_at': FieldValue.serverTimestamp(),
-                                      }, SetOptions(merge: true));
-                                    } catch (_) {}
-                                  }
-                                  if (ctx.mounted && globalPendingMassarEdits.isEmpty) {
-                                    Navigator.pop(ctx);
-                                  }
-                                },
-                                icon: const Icon(Icons.check_circle, size: 14, color: Colors.white),
-                                label: const Text('تم التحديث في مسار 🟢', style: TextStyle(color: Colors.white, fontSize: 11)),
-                                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF15803D), padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4)),
-                              ),
-                            ),
-                          ],
+                    final edit = Map<String, dynamic>.from(
+                        globalPendingMassarEdits[index] as Map);
+                    final statusTxt = (edit['status'] ?? 'تعديل رقم').toString();
+                    final isDeletedWrong = statusTxt.contains('حذف');
+
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1E293B),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: isDeletedWrong
+                              ? const Color(0xFFF59E0B).withValues(alpha: 0.6)
+                              : const Color(0xFF38BDF8).withValues(alpha: 0.45),
                         ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  (edit['name'] ?? '').toString(),
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF0F172A),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  (edit['class'] ?? '').toString(),
+                                  style: const TextStyle(
+                                    color: Color(0xFF38BDF8),
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 4,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              InkWell(
+                                onTap: () {
+                                  final code = (edit['code'] ?? '').toString();
+                                  Clipboard.setData(ClipboardData(text: code));
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text('📋 تم نسخ رمز مسار: $code')),
+                                  );
+                                },
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(Icons.qr_code,
+                                        size: 13, color: Color(0xFFFDE047)),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      '${edit['code']}',
+                                      style: const TextStyle(
+                                        color: Color(0xFFFDE047),
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Text(
+                                '📅 ${edit['date'] ?? ''}',
+                                style: const TextStyle(color: Colors.white54, fontSize: 10.5),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: isDeletedWrong
+                                      ? const Color(0xFF78350F)
+                                      : const Color(0xFF0C4A6E),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  statusTxt,
+                                  style: const TextStyle(color: Colors.white, fontSize: 9.5),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const Divider(color: Color(0xFF334155), height: 14),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              copyPhoneChip('الوصي', (edit['tuteur_phone'] ?? '').toString(),
+                                  const Color(0xFF38BDF8)),
+                              copyPhoneChip('الأب', (edit['father_phone'] ?? '').toString(),
+                                  const Color(0xFF34D399)),
+                              copyPhoneChip('الأم', (edit['mother_phone'] ?? '').toString(),
+                                  const Color(0xFFF472B6)),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: ElevatedButton.icon(
+                              onPressed: () async {
+                                setStateDialog(() {
+                                  globalPendingMassarEdits.removeAt(index);
+                                });
+                                if (mounted) setState(() {});
+                                await _persistPendingMassarEditsEverywhere();
+                                if (ctx.mounted && globalPendingMassarEdits.isEmpty) {
+                                  Navigator.pop(ctx);
+                                }
+                              },
+                              icon: const Icon(Icons.check_circle,
+                                  size: 16, color: Colors.white),
+                              label: const Text(
+                                'تم التحديث في مسار',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: const Color(0xFF15803D),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 12, vertical: 8),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     );
                   },
@@ -4264,7 +5680,7 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
               actions: [
                 TextButton(
                   onPressed: () => Navigator.pop(ctx),
-                  child: const Text('إغلاق', style: TextStyle(color: Colors.grey)),
+                  child: const Text('إغلاق', style: TextStyle(color: Colors.white70)),
                 ),
               ],
             ),
@@ -4447,11 +5863,8 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
           _eleveStatus = '✅ التلاميذ (${_allStudentsData.length})';
         }
 
-        if (data['pending_massar'] != null) {
-          List<dynamic> cloudPending = List<dynamic>.from(data['pending_massar']);
-          if (cloudPending.isNotEmpty) {
-            globalPendingMassarEdits = cloudPending;
-          }
+        if (data.containsKey('pending_massar') && data['pending_massar'] is List) {
+          globalPendingMassarEdits = List<dynamic>.from(data['pending_massar']);
         }
 
         final tt = List<dynamic>.from(cloudBase['timetable'] ?? []);
@@ -4590,31 +6003,114 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
     return _studentLogs[code]!;
   }
 
-  Map<String, dynamic> _mergeStudentLogs(Map<String, dynamic> localLogs, Map<String, dynamic> cloudLogs) {
-    Map<String, dynamic> merged = Map<String, dynamic>.from(cloudLogs);
-    localLogs.forEach((code, rawLocal) {
-      if (!merged.containsKey(code)) {
-        merged[code] = Map<String, dynamic>.from(rawLocal as Map);
-      } else {
-        Map<String, dynamic> cLog = Map<String, dynamic>.from(merged[code] as Map);
-        Map<String, dynamic> lLog = Map<String, dynamic>.from(rawLocal as Map);
-        List<dynamic> cHist = List<dynamic>.from(cLog['history'] ?? []);
-        List<dynamic> lHist = List<dynamic>.from(lLog['history'] ?? []);
-        for (var item in lHist) {
-          bool exists = cHist.any((c) => c['date'] == item['date'] && c['violation'] == item['violation']);
-          if (!exists) cHist.add(item);
+  Map<String, dynamic> _mergeStudentLogs(
+      Map<String, dynamic> localLogs, Map<String, dynamic> cloudLogs) {
+    Map<String, dynamic> merged = {};
+
+    void ingest(Map<String, dynamic> source) {
+      source.forEach((code, rawEntry) {
+        if (rawEntry is! Map) return;
+        final entry = Map<String, dynamic>.from(rawEntry);
+        final rawHist = List<dynamic>.from(entry['history'] ?? []);
+
+        if (!merged.containsKey(code)) {
+          final cleanHist = <dynamic>[];
+          final seen = <String>{};
+          for (int i = 0; i < rawHist.length; i++) {
+            final rh = rawHist[i];
+            if (rh is! Map) continue;
+            final h = Map<String, dynamic>.from(rh);
+            final dt = (h['date'] ?? '').toString().trim();
+            if (dt == 'سجل مسترجع') continue;
+            _ensureHistoryItemFields(h, code, i, entry);
+            final dayOnly = dt.length >= 10 ? dt.substring(0, 10) : dt;
+            final dedupKey = (h['notification_id'] ?? '').toString().startsWith('N_')
+                ? h['notification_id'].toString()
+                : '$dayOnly|${(h['violation'] ?? '').toString().trim()}|${(h['category'] ?? '').toString().trim()}';
+            if (seen.add(dedupKey)) cleanHist.add(h);
+          }
+          entry['history'] = cleanHist;
+          entry['notifications_count'] = cleanHist.length;
+          merged[code] = entry;
+          return;
         }
-        cLog['history'] = cHist;
-        cLog['notifications_count'] = [cLog['notifications_count'] ?? 0, lLog['notifications_count'] ?? 0, cHist.length].reduce((a, b) => (a as int) > (b as int) ? a : b);
-        cLog['calls_count'] = [cLog['calls_count'] ?? 0, lLog['calls_count'] ?? 0].reduce((a, b) => (a as int) > (b as int) ? a : b);
-        String firstAuth = (cLog['first_author'] ?? lLog['first_author'] ?? cLog['author'] ?? lLog['author'] ?? '').toString().trim();
+
+        final existing = Map<String, dynamic>.from(merged[code] as Map);
+        final eHist = List<dynamic>.from(existing['history'] ?? []);
+        final Map<String, int> keyToIndex = {};
+        for (int i = 0; i < eHist.length; i++) {
+          if (eHist[i] is! Map) continue;
+          final m = Map<String, dynamic>.from(eHist[i] as Map);
+          _ensureHistoryItemFields(m, code, i, existing);
+          eHist[i] = m;
+          final dt = (m['date'] ?? '').toString().trim();
+          final dayOnly = dt.length >= 10 ? dt.substring(0, 10) : dt;
+          keyToIndex[m['notification_id'].toString()] = i;
+          keyToIndex['$dayOnly|${(m['violation'] ?? '').toString().trim()}'] = i;
+        }
+
+        for (int i = 0; i < rawHist.length; i++) {
+          final rh = rawHist[i];
+          if (rh is! Map) continue;
+          final h = Map<String, dynamic>.from(rh);
+          final dt = (h['date'] ?? '').toString().trim();
+          if (dt == 'سجل مسترجع') continue;
+          _ensureHistoryItemFields(h, code, i, entry);
+          final dayOnly = dt.length >= 10 ? dt.substring(0, 10) : dt;
+          final idKey = h['notification_id'].toString();
+          final contentKey = '$dayOnly|${(h['violation'] ?? '').toString().trim()}';
+          final existingIdx = keyToIndex[idKey] ?? keyToIndex[contentKey];
+
+          if (existingIdx == null) {
+            keyToIndex[idKey] = eHist.length;
+            keyToIndex[contentKey] = eHist.length;
+            eHist.add(h);
+          } else {
+            final cur = Map<String, dynamic>.from(eHist[existingIdx] as Map);
+            if (cur['responded'] != 'نعم' && h['responded'] == 'نعم') cur['responded'] = 'نعم';
+            if (cur['attended'] != 'نعم' && h['attended'] == 'نعم') cur['attended'] = 'نعم';
+            if (cur['resolved'] != 'نعم' && h['resolved'] == 'نعم') cur['resolved'] = 'نعم';
+            if ((cur['sent_at'] ?? '').toString().isEmpty &&
+                (h['sent_at'] ?? '').toString().isNotEmpty) {
+              cur['sent_at'] = h['sent_at'];
+            }
+            if ((cur['date'] ?? '').toString().trim() == 'سابق' && dt != 'سابق' && dt.isNotEmpty) {
+              cur['date'] = dt;
+            }
+            eHist[existingIdx] = cur;
+          }
+        }
+
+        existing['history'] = eHist;
+        existing['notifications_count'] = eHist.length;
+        final eCalls = (existing['calls_count'] as num?)?.toInt() ?? 0;
+        final nCalls = (entry['calls_count'] as num?)?.toInt() ?? 0;
+        existing['calls_count'] = eCalls > nCalls ? eCalls : nCalls;
+        final eVisits = (existing['parent_visits'] as num?)?.toInt() ?? 0;
+        final nVisits = (entry['parent_visits'] as num?)?.toInt() ?? 0;
+        existing['parent_visits'] = eVisits > nVisits ? eVisits : nVisits;
+        String firstAuth = (existing['first_author'] ??
+            entry['first_author'] ??
+            existing['author'] ??
+            entry['author'] ??
+            '')
+            .toString()
+            .trim();
         if (firstAuth.isNotEmpty) {
-          cLog['first_author'] = firstAuth;
-          cLog['author'] = firstAuth;
+          existing['first_author'] = firstAuth;
+          existing['author'] = firstAuth;
         }
-        merged[code] = cLog;
-      }
-    });
+        if ((existing['last_sent_date'] ?? '').toString().isEmpty &&
+            (entry['last_sent_date'] ?? '').toString().isNotEmpty) {
+          existing['last_sent_date'] = entry['last_sent_date'];
+        }
+        _recalcLogSummaryFromHistory(existing);
+        merged[code] = existing;
+      });
+    }
+
+    ingest(cloudLogs);
+    ingest(localLogs);
     return merged;
   }
 
@@ -4625,46 +6121,28 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
         msg.contains('التشويش وإثارة الفوضى');
   }
 
-  Future<void> _sendSmsMessage(String phoneNumber, String messageContent, {String? studentCode, String? category}) async {
+  Future<void> _sendSmsMessage(
+      String phoneNumber,
+      String messageContent, {
+        String? studentCode,
+        String? category,
+      }) async {
     String cleanPhone = _cleanPhoneForCallOrSms(phoneNumber);
     if (cleanPhone.isEmpty) return;
 
-    // 1. فتح تطبيق SMS فوراً بدون انتظار السحابة
-    final Uri smsUri = Uri(
-      scheme: 'sms',
-      path: cleanPhone,
-      queryParameters: <String, String>{'body': messageContent},
+    await _launchSmsOrCopyFallback(
+      cleanPhone,
+      messageContent,
+      errorText: '❌ تعذر فتح تطبيق الرسائل النصية',
     );
-    await _launchExternalFast(smsUri, errorText: '❌ تعذر فتح تطبيق الرسائل النصية');
 
-    // 2. التوثيق والمزامنة في الخلفية
     if (studentCode != null && studentCode.isNotEmpty) {
-      var log = _getStudentLog(studentCode);
-      log['notifications_count'] = (log['notifications_count'] ?? 0) + 1;
-      log['communication_type'] = 'SMS 📱';
-      log['last_violation'] = messageContent;
-      log['archive_category'] = category ?? 'إشعارات عامة';
-      log['violation_count'] = (log['violation_count'] ?? 0) + 1;
-
-      List<dynamic> history = List<dynamic>.from(log['history'] ?? []);
-      String currentDate = DateFormat('yyyy-MM-dd').format(DateTime.now());
-      String existingFirst = (log['first_author'] ?? log['author'] ?? '').toString().trim();
-      String firstAuthor = (existingFirst.isNotEmpty && existingFirst != 'الإدارة')
-          ? existingFirst
-          : _currentAdminName;
-
-      history.add({
-        'date': currentDate,
-        'category': category ?? 'إشعارات عامة',
-        'violation': messageContent,
-        'author': firstAuthor,
-      });
-      log['history'] = history;
-      log['first_author'] = firstAuthor;
-      log['author'] = firstAuthor;
-
-      if (mounted) setState(() {});
-      unawaited(_syncDataToCloudAndMemory(targetStudentCode: studentCode));
+      await _recordNotificationInArchive(
+        studentCode: studentCode,
+        messageContent: messageContent,
+        category: category ?? 'رسالة حرة',
+        communicationType: 'SMS 📱',
+      );
 
       if (_requiresTeacherAlert(messageContent) && mounted) {
         Future.delayed(const Duration(milliseconds: 700), () {
@@ -4674,7 +6152,11 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
     }
   }
 
-  Future<void> _sendBulkSmsMessage(List<dynamic> recipients, String messageContent, {String category = 'إشعارات عامة'}) async {
+  Future<void> _sendBulkSmsMessage(
+      List<dynamic> recipients,
+      String messageContent, {
+        String category = 'رسالة حرة',
+      }) async {
     if (recipients.isEmpty) return;
 
     String genericMsg = messageContent
@@ -4690,26 +6172,24 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
 
     List<String> cleanPhones = [];
     for (var item in recipients) {
-      Map<String, dynamic> rec = item as Map<String, dynamic>;
-      String p = _cleanPhoneForCallOrSms(rec['phone'].toString());
+      Map<String, dynamic> rec = Map<String, dynamic>.from(item as Map);
+      String p = _cleanPhoneForCallOrSms((rec['phone'] ?? '').toString());
       if (p.isNotEmpty && !cleanPhones.contains(p)) cleanPhones.add(p);
     }
     if (cleanPhones.isEmpty) return;
 
-    String separator = Platform.isIOS ? ',' : ';';
-    final Uri smsUri = Uri(
-      scheme: 'sms',
-      path: cleanPhones.join(separator),
-      queryParameters: <String, String>{'body': genericMsg},
+    String separator = (!kIsWeb && Platform.isIOS) ? ',' : ';';
+    await _launchSmsOrCopyFallback(
+      cleanPhones.join(separator),
+      genericMsg,
+      errorText: '❌ تعذر فتح تطبيق الرسائل الجماعية',
     );
-    await _launchExternalFast(smsUri, errorText: '❌ تعذر فتح تطبيق الرسائل الجماعية');
 
     Set<String> loggedCodes = {};
     for (var item in recipients) {
-      Map<String, dynamic> rec = item as Map<String, dynamic>;
+      Map<String, dynamic> rec = Map<String, dynamic>.from(item as Map);
       String code = (rec['code'] ?? '').toString();
-      if (code.isNotEmpty && !loggedCodes.contains(code)) {
-        loggedCodes.add(code);
+      if (code.isNotEmpty && loggedCodes.add(code)) {
         await _recordNotificationInArchive(
           studentCode: code,
           messageContent: genericMsg,
@@ -4720,18 +6200,14 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
     }
   }
 
-  Future<void> _makePhoneCallWithCounter(String phoneNumber, String studentCode) async {
-    if (phoneNumber.trim().isEmpty || phoneNumber == 'غير متوفر') return;
-    final String cleanNumber = _cleanPhoneForCallOrSms(phoneNumber);
+  Future<void> _recordStudentCallCounter(String phoneNumber, String studentCode) async {
+    final String cleanNumber = toLocalMoroccanPhone(phoneNumber);
     if (cleanNumber.isEmpty) return;
 
-    // 1. فتح تطبيق الاتصال فوراً بدون أي تأخير
-    final Uri launchUri = Uri(scheme: 'tel', path: cleanNumber);
-    await _launchExternalFast(launchUri, errorText: '❌ تعذر فتح تطبيق الاتصال');
-
-    // 2. تسجيل المكالمة ومزامنتها في الخلفية
     var log = _getStudentLog(studentCode);
-    String currentDate = DateFormat('yyyy-MM-dd').format(DateTime.now());
+    final now = DateTime.now();
+    String currentDate = DateFormat('yyyy-MM-dd').format(now);
+    String currentStamp = DateFormat('yyyy-MM-dd HH:mm').format(now);
     String callDetail = 'اتصال هاتفي مباشر بولي الأمر ($cleanNumber) 📞';
 
     String existingFirst = (log['first_author'] ?? log['author'] ?? '').toString().trim();
@@ -4742,21 +6218,32 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
     log['calls_count'] = (log['calls_count'] ?? 0) + 1;
     log['communication_type'] = 'اتصال هاتفي مباشر 📞';
     log['last_violation'] = callDetail;
+    log['last_sent_date'] = currentStamp;
     log['first_author'] = firstAuthor;
     log['author'] = firstAuthor;
 
     List<dynamic> history = List<dynamic>.from(log['history'] ?? []);
+    final nid = _generateNotificationId(studentCode);
     history.add({
+      'notification_id': nid,
       'date': currentDate,
-      'category': log['archive_category'] ?? 'ملف المواظبة و السلوك',
+      'sent_at': currentStamp,
+      'category': log['archive_category'] ?? 'ملف المواظبة والسلوك',
       'violation': callDetail,
+      'communication_type': 'اتصال هاتفي مباشر 📞',
       'author': firstAuthor,
+      'responded': 'لا',
+      'attended': 'لا',
+      'resolved': 'لا',
     });
     log['history'] = history;
+    _selectedTrackingNotifId = nid;
 
     if (mounted) setState(() {});
     unawaited(_syncDataToCloudAndMemory(targetStudentCode: studentCode));
   }
+
+
 
 
 
@@ -4800,12 +6287,7 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
       }
 
       String formattedSmsPhone = _cleanPhoneForCallOrSms(cleanPhone);
-      final Uri smsUri = Uri(
-        scheme: 'sms',
-        path: formattedSmsPhone,
-        queryParameters: <String, String>{'body': personalizedMsg},
-      );
-      await _launchExternalFast(smsUri);
+      await _launchSmsOrCopyFallback(formattedSmsPhone, personalizedMsg);
 
 
       if (i < recipients.length - 1) {
@@ -4847,9 +6329,20 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
 
     for (int i = 0; i < recipients.length; i++) {
       Map<String, dynamic> recipient = recipients[i] as Map<String, dynamic>;
-      String cleanPhone = _cleanPhoneForWhatsApp(recipient['phone'].toString());
+      String waPhone = normalizeMoroccanPhone(recipient['phone'].toString());
 
       String name = recipient['name']?.toString() ?? '';
+      if (waPhone.length < 9) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('⚠️ رقم واتساب غير صالح للتلميذ(ة): $name'),
+              backgroundColor: Colors.orange,
+            ),
+          );
+        }
+        continue;
+      }
       String code = recipient['code']?.toString() ?? '';
       String gender = recipient['gender']?.toString().trim() ?? 'ذكر';
       bool isFemale = gender == 'انثى' || gender == 'أنثى';
@@ -4878,9 +6371,13 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
       }
 
       String encodedMsg = Uri.encodeComponent(personalizedMsg);
-      final Uri waUri = Uri.parse('https://wa.me/$cleanPhone?text=$encodedMsg');
-      final Uri waAppUri = Uri.parse('whatsapp://send?phone=$cleanPhone&text=$encodedMsg');
-      await _launchExternalFast(waUri, fallbackUri: waAppUri);
+      final Uri waUri = Uri.parse('https://wa.me/$waPhone?text=$encodedMsg');
+      final Uri waAppUri = Uri.parse('whatsapp://send?phone=$waPhone&text=$encodedMsg');
+      await _launchExternalFast(
+        waUri,
+        fallbackUri: waAppUri,
+        errorText: '❌ تعذر فتح تطبيق واتساب للرقم $waPhone',
+      );
 
       if (i < recipients.length - 1) {
         if (!mounted) break;
@@ -5464,7 +6961,12 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
     );
   }
 
-  Future<void> _sendWhatsAppMessage(String phoneNumber, String messageContent, String studentCode, String category) async {
+  Future<void> _sendWhatsAppMessage(
+      String phoneNumber,
+      String messageContent,
+      String studentCode,
+      String category,
+      ) async {
     String cleanPhone = _cleanPhoneForWhatsApp(phoneNumber);
     if (cleanPhone.isEmpty) return;
 
@@ -5477,45 +6979,18 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
     final Uri whatsappUri = Uri.parse('https://wa.me/$cleanPhone?text=$encodedMessage');
     final Uri whatsappAppUri = Uri.parse('whatsapp://send?phone=$cleanPhone&text=$encodedMessage');
 
-    // فتح الواتساب فوراً
-    await _launchExternalFast(whatsappUri, fallbackUri: whatsappAppUri, errorText: '❌ تعذر فتح تطبيق واتساب');
+    await _launchExternalFast(
+      whatsappUri,
+      fallbackUri: whatsappAppUri,
+      errorText: '❌ تعذر فتح تطبيق واتساب',
+    );
 
-    var log = _getStudentLog(studentCode);
-    log['notifications_count'] = (log['notifications_count'] ?? 0) + 1;
-    log['communication_type'] = 'واتساب 🟢';
-    log['last_violation'] = messageContent;
-    log['archive_category'] = category;
-    log['violation_count'] = (log['violation_count'] ?? 0) + 1;
-
-    List<dynamic> history = List<dynamic>.from(log['history'] ?? []);
-    String currentDate = DateFormat('yyyy-MM-dd').format(DateTime.now());
-    String existingFirst = (log['first_author'] ?? log['author'] ?? '').toString().trim();
-    String firstAuthor = (existingFirst.isNotEmpty && existingFirst != 'الإدارة')
-        ? existingFirst
-        : _currentAdminName;
-
-    history.add({
-      'date': currentDate,
-      'category': category,
-      'violation': messageContent,
-      'author': firstAuthor,
-    });
-    log['history'] = history;
-    log['first_author'] = firstAuthor;
-    log['author'] = firstAuthor;
-
-    if (category.contains('المواظبة')) {
-      log['violation_type'] = 'سلوك';
-    } else if (category.contains('الغياب')) {
-      log['violation_type'] = 'غياب';
-    } else if (category.contains('الصحية')) {
-      log['violation_type'] = 'صحي';
-    } else if (category.contains('التسجيل')) {
-      log['violation_type'] = 'تسجيلي';
-    }
-    if (mounted) setState(() {});
-    // مزامنة سجل هذا التلميذ فقط في الخلفية بدل مزامنة المدرسة كاملة
-    unawaited(_syncDataToCloudAndMemory(targetStudentCode: studentCode));
+    unawaited(_recordNotificationInArchive(
+      studentCode: studentCode,
+      messageContent: messageContent,
+      category: category,
+      communicationType: 'واتساب 🟢',
+    ));
   }
 
 
@@ -5769,8 +7244,91 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
 
                         const Divider(color: Color(0xFF374151), height: 20),
 
-                        const Text('سجل التقارير والمخالفات (يمكنك حذف الخطأ 🗑️):', style: TextStyle(color: Color(0xFF93C5FD), fontSize: 12, fontWeight: FontWeight.bold)),
-                        const SizedBox(height: 8),
+                        FutureBuilder<List<String>>(
+                          future: _loadTeacherNotesForStudent(student),
+                          builder: (context, snap) {
+                            final notes = snap.data ?? const <String>[];
+                            return Container(
+                              width: double.infinity,
+                              margin: const EdgeInsets.only(bottom: 10),
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF1F2937),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: notes.isNotEmpty
+                                      ? const Color(0xFFFDE047).withValues(alpha: 0.6)
+                                      : const Color(0xFF374151),
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      const Expanded(
+                                        child: Text(
+                                          '📝 ملاحظات الأساتذة (من الملف الإحصائي الشامل):',
+                                          style: TextStyle(
+                                            color: Color(0xFFFDE047),
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                      ),
+                                      if (notes.isNotEmpty)
+                                        TextButton.icon(
+                                          style: TextButton.styleFrom(
+                                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                                            minimumSize: const Size(0, 26),
+                                          ),
+                                          onPressed: () {
+                                            final combined = notes.join('\n');
+                                            Clipboard.setData(ClipboardData(text: combined));
+                                            ScaffoldMessenger.of(context).showSnackBar(
+                                              const SnackBar(
+                                                content: Text('📋 تم نسخ جميع ملاحظات الأساتذة لإدراجها داخل تفاصيل الرد'),
+                                                backgroundColor: Color(0xFF15803D),
+                                              ),
+                                            );
+                                          },
+                                          icon: const Icon(Icons.copy, size: 14, color: Color(0xFF34D399)),
+                                          label: const Text(
+                                            'نسخ لتفاصيل الرد',
+                                            style: TextStyle(color: Color(0xFF34D399), fontSize: 10.5),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 4),
+                                  if (snap.connectionState == ConnectionState.waiting)
+                                    const Text('جاري جلب ملاحظات الأساتذة...',
+                                        style: TextStyle(color: Colors.white54, fontSize: 10.5))
+                                  else if (notes.isEmpty)
+                                    const Text('لا توجد ملاحظات مسجلة من الأساتذة حالياً.',
+                                        style: TextStyle(color: Colors.white54, fontSize: 10.5))
+                                  else
+                                    ...notes.map((line) => Padding(
+                                      padding: const EdgeInsets.only(bottom: 3),
+                                      child: SelectableText(
+                                        '• $line',
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11,
+                                          height: 1.4,
+                                        ),
+                                      ),
+                                    )),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+
+                        const Divider(color: Color(0xFF374151), height: 20),
+
+                        const Text('سجل التقارير والمخالفات (يمكنك حذف الخطأ 🗑️):', style: TextStyle(color: Color(0xFF93C5FD), fontSize: 12, fontWeight: FontWeight.bold)),    const SizedBox(height: 8),
 
                         if (history.isEmpty)
                           const Text('لا توجد مخالفات أو تقارير مسجلة.', style: TextStyle(color: Colors.white70, fontSize: 11))
@@ -5990,8 +7548,8 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
   }
 
   Future<void> _exportSingleStudentPDF(Map<String, dynamic> student, Map<String, dynamic> log, String evaluationText, String schoolYear, List<dynamic> history) async {
+    final List<String> teacherNotes = await _loadTeacherNotesForStudent(student);
     final pdf = pw.Document();
-    // تغيير الخط إلى Amiri لتفادي مشكل الياء والنقطتين
     final font = await PdfGoogleFonts.amiriRegular();
     final boldFont = await PdfGoogleFonts.amiriBold();
 
@@ -6015,18 +7573,15 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
                   pw.SizedBox(height: 10),
                   pw.Divider(thickness: 1.5),
                   pw.SizedBox(height: 15),
-
                   pw.Center(child: pw.Text('البطاقة التربوية الشاملة للتلميذ', style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold))),
                   pw.Center(child: pw.Text('الموسم الدراسي: $schoolYear (طبعة بتاريخ: ${DateFormat('yyyy-MM-dd').format(DateTime.now())})', style: const pw.TextStyle(fontSize: 10, color: PdfColors.grey700))),
                   pw.SizedBox(height: 20),
-
                   _buildPdfRow('الاسم الكامل للتلميذ(ة):', cleanPdfText(student['name']), boldFont),
                   _buildPdfRow('المستوى والقسم:', cleanPdfText(student['class']), boldFont),
                   _buildPdfRow('رقم مسار:', cleanPdfText(student['code']), boldFont),
                   pw.SizedBox(height: 15),
                   pw.Divider(thickness: 1, color: PdfColors.grey500),
                   pw.SizedBox(height: 15),
-
                   pw.Text('الإحصائيات العامة ونقطة المواظبة والسلوك:', style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
                   pw.SizedBox(height: 8),
                   ...(() {
@@ -6043,35 +7598,42 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
                   _buildPdfRow('مجموع الإشعارات المرسلة:', '${log['notifications_count'] ?? 0} إشعار', boldFont),
                   _buildPdfRow('مجموع الاتصالات الهاتفية:', '${log['calls_count'] ?? 0} مكالمة', boldFont),
                   _buildPdfRow('عدد زيارات ولي الأمر:', '${log['parent_visits'] ?? 0} زيارة', boldFont),
-
                   pw.SizedBox(height: 15),
                   pw.Divider(thickness: 1, color: PdfColors.grey500),
                   pw.SizedBox(height: 15),
-
                   pw.Text('سجل التقارير والمخالفات بالتفصيل:', style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
                   pw.SizedBox(height: 10),
-
                   if (history.isEmpty)
                     pw.Text('لا توجد تقارير أو مخالفات مسجلة في ملف هذا التلميذ.', style: const pw.TextStyle(fontSize: 12))
                   else
                     ...history.map((item) => pw.Padding(
-                        padding: const pw.EdgeInsets.only(bottom: 8),
-                        child: pw.Row(
-                          crossAxisAlignment: pw.CrossAxisAlignment.start,
-                          children: [
-                            pw.Text('[${cleanPdfText(item['date'])}] ', style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold)),
-                            pw.Expanded(child: pw.Text('- ${cleanPdfText(item['violation'])} (${cleanPdfText(item['category'])})', style: const pw.TextStyle(fontSize: 11))),
-                          ],
-                        )
+                      padding: const pw.EdgeInsets.only(bottom: 8),
+                      child: pw.Row(
+                        crossAxisAlignment: pw.CrossAxisAlignment.start,
+                        children: [
+                          pw.Text('[${cleanPdfText(item['date'])}] ', style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold)),
+                          pw.Expanded(child: pw.Text('- ${cleanPdfText(item['violation'])} (${cleanPdfText(item['category'])})', style: const pw.TextStyle(fontSize: 11))),
+                        ],
+                      ),
                     )),
-
-                  pw.SizedBox(height: 40),
+                  if (teacherNotes.isNotEmpty) ...[
+                    pw.SizedBox(height: 12),
+                    pw.Divider(thickness: 1, color: PdfColors.grey500),
+                    pw.SizedBox(height: 8),
+                    pw.Text('ملاحظات الأساتذة:', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
+                    pw.SizedBox(height: 6),
+                    ...teacherNotes.map((n) => pw.Padding(
+                      padding: const pw.EdgeInsets.only(bottom: 4),
+                      child: pw.Text('• ${cleanPdfText(n)}', style: const pw.TextStyle(fontSize: 10.5)),
+                    )),
+                  ],
+                  pw.SizedBox(height: 36),
                   pw.Row(
-                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                      children: [
-                        pw.Text('توقيع الإدارة التربوية:', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 12)),
-                        pw.Text('توقيع ولي الأمر (عِلم وخبر):', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 12)),
-                      ]
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Text('توقيع الإدارة التربوية:', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 12)),
+                      pw.Text('توقيع ولي الأمر (عِلم وخبر):', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 12)),
+                    ],
                   ),
                   pw.SizedBox(height: 40),
                 ],
@@ -6100,61 +7662,7 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
     );
   }
 
-  void _showUserGuide(BuildContext context) {
-    showDialog(
-      context: context,
-      builder: (BuildContext context) {
-        return Directionality(
-          textDirection: TextDirection.rtl,
-          child: AlertDialog(
-            backgroundColor: const Color(0xFF1F2937),
-            title: const Row(
-              children: [
-                Icon(Icons.menu_book, color: Color(0xFF38BDF8)),
-                SizedBox(width: 8),
-                Text('دليل الاستخدام وطريقة دمج الملفات', style: TextStyle(color: Colors.white, fontSize: 15)),
-              ],
-            ),
-            content: const SingleChildScrollView(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'بعد تفعيل التطبيق، يُرجى من شخص واحد فقط من المؤسسة (المشرف الرئيسي) إدخال الملفات المطلوبة، حيث سيتم حفظ البيانات وربطها برمز المؤسسة، وذلك باتباع الخطوات التالية:\n\n'
-                        'اولا : ملف الأولياء (زر الاصفر)\n'
-                        'خطوات دمج ملفات أقسام أولياء الأمور واستخراجها بصيغة CSV (عبر Excel و Power Query):\n'
-                        '- الخطوة الأولى (تجميع الملفات في مجلد):\n'
-                        'قم بوضع جميع ملفات إكسل الخاصة بأولياء أمور الأقسام داخل مجلد واحد على حاسوبك.\n'
-                        'ـ الخطوة الثانية (فتح ملف إكسل جديد):\n'
-                        'ابحث في نظام الويندوز عن تطبيق Excel وافتحه واختار Nouveau classeur.\n'
-                        '- الخطوة الثالثة (جلب البيانات من المجلد):\n'
-                        'من القائمة العلوية، انقر على تبويب Données (بيانات) ثم Obtenir des données ثم À partir d\'un fichier ثم Dossier.\n'
-                        '- الخطوة الرابعة (تحديد المجلد والدمج):\n'
-                        'اختر المجلد واضغط على فتح، ثم اختر Combiner et transformer في القائمة، ثم اختر ورقة Tuteur واضغط OK.\n'
-                        '- الخطوة الخامسة (إغلاق محرر الباور كويري):\n'
-                        'اضغط في أعلى اليسار على Fermer et charger لكي تظهر البيانات مجتمعة في جدول الإكسل.\n'
-                        'الخطوة السهلة والأخيرة (الحفظ بصيغة CSV المتوافقة UTF-8):\n'
-                        'انقر على قائمة Fichier ثم Enregistrer sous، وفي نوع الملف اختر:\n'
-                        '👉 CSV UTF-8 (délimité par des virgules) (*.csv) لضمان دعم الحروف العربية، ثم احفظ الملف واستخدمه في التطبيق!\n\n'
-                        'ثانيا : ملف التلاميذ (الزر الأخضر)\n'
-                        'ملف التلاميذ (ListEleve_*.xlsx) يكون جاهزاً بصيغة إكسل رسمية من مسار، ويتم تحميله مباشرة بالضغط على الزر الأخضر.\n\n'
-                        '💡 ملاحظة: تحميل الملفات والمسح مقتصر حصرياً على المشرف الرئيسي للأمان.',
-                    style: TextStyle(color: Color(0xFF93C5FD), fontSize: 12, height: 1.4),
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('إغلاق', style: TextStyle(color: Color(0xFF38BDF8), fontWeight: FontWeight.bold)),
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
+
 
   Future<void> _showArchiveReports(BuildContext context) async {
     try {
@@ -6195,11 +7703,11 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
               height: 470,
               child: ListView(
                 children: [
-                  _buildArchiveCategoryTile(context, 'ملف المواظبة و السلوك', 'الهاتف، التشويش، الهندام، الواجبات...'),
-                  _buildArchiveCategoryTile(context, 'ملف الغياب و التاخر المتكرر', 'التأخرات الصباحية والمسائية والغياب اليومي'),
-                  _buildArchiveCategoryTile(context, 'ملف الالتزامات و الاشعارات', 'الالتزامات، عدم الالتحاق، الانقطاع والتشطيب'),
-                  _buildArchiveCategoryTile(context, 'ملف الحالات الصحية و الطارئة', 'الحوادث المدرسية والحالات المرضية الطارئة'),
-                  _buildArchiveCategoryTile(context, 'ملف التسجيل و اداء الواجبات', 'تذكير بوثائق التسجيل والواجبات'),
+                  _buildArchiveCategoryTile(context, 'ملف المواظبة والسلوك', 'حيازة الهاتف النقال، التشويش وإثارة الفوضى، التماطل والاختباء، مخالفة الهندام، الأدوات والواجبات، عدم كتابة الدروس'),
+                  _buildArchiveCategoryTile(context, 'ملف الغياب والتأخر المتكرر', 'إشعار بالتأخر المتكرر، إشعار بالغياب اليومي'),
+                  _buildArchiveCategoryTile(context, 'ملف الالتزامات والإشعارات', 'التزام بحسن السلوك، التزام بالمواظبة، إشعار بعدم الالتحاق، إشعار بالانقطاع، إشعار بالتشطيب'),
+                  _buildArchiveCategoryTile(context, 'ملف الحالات الصحية والطارئة', 'استفسار حالة مرضية / صحية، تحديث الملف الصحي'),
+                  _buildArchiveCategoryTile(context, 'ملف التسجيل وأداء الواجبات', 'تذكير بوثائق التسجيل والخلاص'),
                   _buildArchiveCategoryTile(context, 'تقارير التتبع والمردودية', 'إشعارات النقط وتحسن المردودية التربوية'),
                   _buildArchiveCategoryTile(context, 'ملف القن السري (مسار)', 'بيانات ولوج الولي والتلميذ لمنظومة مسار'),
                   _buildArchiveCategoryTile(context, 'رسالة حرة', 'الرسائل الحرة والإشعارات العامة والمستوردة من SMS وواتساب'),
@@ -6274,53 +7782,73 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
           builder: (context, setStateDialog) {
             List<dynamic> allItems = [];
 
+            bool matchesCategory(String itemCatRaw, String targetCatRaw) {
+              final itemCat = itemCatRaw.replaceAll(' ', '').replaceAll('أ', 'ا').replaceAll('إ', 'ا');
+              final targetCat = targetCatRaw.replaceAll(' ', '').replaceAll('أ', 'ا').replaceAll('إ', 'ا');
+              if (targetCat.contains('الشامل')) return true;
+              if (itemCat == targetCat) return true;
+              if (targetCat.contains('الصحية') && itemCat.contains('الصحية')) return true;
+              if (targetCat.contains('الغياب') && itemCat.contains('الغياب')) return true;
+              if (targetCat.contains('المواظبة') && itemCat.contains('المواظبة')) return true;
+              if (targetCat.contains('الالتزامات') && itemCat.contains('الالتزامات')) return true;
+              if (targetCat.contains('التسجيل') && itemCat.contains('التسجيل')) return true;
+              if (targetCat.contains('رسالةحرة') &&
+                  (itemCat.contains('اشعاراتعامة') || itemCat.contains('حرة'))) {
+                return true;
+              }
+              if (targetCat.contains('المردودية') && itemCat.contains('المردودية')) return true;
+              if (targetCat.contains('القنالسري') && itemCat.contains('القنالسري')) return true;
+              return false;
+            }
+
             _studentLogs.forEach((code, log) {
-              var student = _allStudentsData.firstWhere((s) => s['code'] == code, orElse: () => {'name': code, 'class': 'غير محدد'});
-              List<dynamic> history = log['history'] ?? [];
+              var student = _allStudentsData.firstWhere(
+                    (s) => s['code'] == code,
+                orElse: () => {'name': code, 'class': 'غير محدد'},
+              );
+              List<dynamic> history = List<dynamic>.from(log['history'] ?? []);
 
               if (history.isNotEmpty) {
-                for (var item in history) {
-                  bool matchesCategory(String itemCat, String targetCat) {
-                    if (targetCat == 'الملف الإحصائي الشامل') return true;
-                    if (itemCat == targetCat) return true;
-                    if (targetCat.contains('الصحية') && itemCat.contains('الصحية')) return true;
-                    if (targetCat.contains('الغياب') && itemCat.contains('الغياب')) return true;
-                    if (targetCat.contains('المواظبة') && itemCat.contains('المواظبة')) return true;
-                    if (targetCat.contains('الالتزامات') && itemCat.contains('الالتزامات')) return true;
-                    if (targetCat.contains('التسجيل') && itemCat.contains('التسجيل')) return true;
-                    if (targetCat == 'رسالة حرة' && (itemCat == 'إشعارات عامة' || itemCat.contains('حرة'))) return true;
-                    if (targetCat.contains('المردودية') && itemCat.contains('المردودية')) return true;
-                    if (targetCat.contains('القن السري') && itemCat.contains('القن السري')) return true;
-                    return false;
-                  }
-                  if (matchesCategory((item['category'] ?? '').toString(), categoryTitle)) {
+                for (int hIdx = 0; hIdx < history.length; hIdx++) {
+                  final rawItem = history[hIdx];
+                  if (rawItem is! Map) continue;
+                  final Map<String, dynamic> item = Map<String, dynamic>.from(rawItem);
+                  final dtVal = (item['date'] ?? '').toString().trim();
+                  if (dtVal == 'سجل مسترجع') continue;
+                  _ensureHistoryItemFields(item, code, hIdx, Map<String, dynamic>.from(log as Map));
+                  history[hIdx] = item;
+                  log['history'] = history;
 
+                  if (matchesCategory((item['category'] ?? '').toString(), categoryTitle)) {
+                    final displayDate = (item['sent_at'] ?? '').toString().trim().isNotEmpty
+                        ? item['sent_at'].toString()
+                        : dtVal;
                     allItems.add({
                       'code': code,
+                      'notification_id': item['notification_id'],
                       'name': student['name'],
                       'class': student['class'],
                       'log': log,
-                      'date': item['date'],
+                      'date': displayDate.isEmpty ? 'غير مؤرخ' : displayDate,
                       'category': item['category'],
                       'violation': item['violation'],
-                      'author': (log['first_author'] != null && log['first_author'].toString().trim().isNotEmpty) ? log['first_author'] : ((item['author'] != null && item['author'].toString().trim().isNotEmpty) ? item['author'] : _currentAdminName),
+                      'author': (item['author'] != null && item['author'].toString().trim().isNotEmpty)
+                          ? item['author']
+                          : ((log['first_author'] != null && log['first_author'].toString().trim().isNotEmpty)
+                          ? log['first_author']
+                          : _currentAdminName),
+                      'responded': item['responded'] ?? 'لا',
+                      'attended': item['attended'] ?? 'لا',
+                      'resolved': item['resolved'] ?? 'لا',
                       'is_history': true,
                       'history_item': item,
                     });
                   }
                 }
-              } else if (log['communication_type'] != 'لم يتم التواصل' || (log['calls_count'] ?? 0) > 0 || (log['notifications_count'] ?? 0) > 0) {
-                String savedCat = (log['archive_category'] ?? '').toString().replaceAll(' ', '');
-                String targetClean = categoryTitle.replaceAll(' ', '');
-                bool isCatMatch = categoryTitle == 'الملف الإحصائي الشامل' ||
-                    savedCat == targetClean ||
-                    (targetClean.contains('المواظبة') && savedCat.contains('المواظبة')) ||
-                    (targetClean.contains('الغياب') && savedCat.contains('الغياب')) ||
-                    (targetClean.contains('الالتزامات') && savedCat.contains('الالتزامات')) ||
-                    (targetClean.contains('الصحية') && savedCat.contains('الصحية')) ||
-                    (targetClean.contains('التسجيل') && savedCat.contains('التسجيل'));
-                if (isCatMatch) {
-
+              } else if (log['communication_type'] != 'لم يتم التواصل' ||
+                  (log['calls_count'] ?? 0) > 0 ||
+                  (log['notifications_count'] ?? 0) > 0) {
+                if (matchesCategory((log['archive_category'] ?? '').toString(), categoryTitle)) {
                   String fallbackDetail = (log['last_violation'] ?? '').toString();
                   if (fallbackDetail.isEmpty || fallbackDetail == 'لم يتم تسجيل مخالفة بعد') {
                     fallbackDetail = (log['calls_count'] ?? 0) > 0
@@ -6329,16 +7857,21 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
                   }
                   String fallbackAuthor = (log['author'] ?? '').toString().trim();
                   if (fallbackAuthor.isEmpty) fallbackAuthor = _currentAdminName;
+                  final realDate = (log['last_sent_date'] ?? '').toString().trim();
 
                   allItems.add({
                     'code': code,
+                    'notification_id': _generateNotificationId(code),
                     'name': student['name'],
                     'class': student['class'],
                     'log': log,
-                    'date': DateFormat('yyyy-MM-dd').format(DateTime.now()),
+                    'date': realDate.isNotEmpty ? realDate : 'غير مؤرخ',
                     'category': log['archive_category'] ?? categoryTitle,
                     'violation': fallbackDetail,
                     'author': fallbackAuthor,
+                    'responded': log['responded'] ?? 'لا',
+                    'attended': log['attended'] ?? 'لا',
+                    'resolved': log['resolved'] ?? 'لا',
                     'is_history': false,
                   });
                 }
@@ -6620,17 +8153,50 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
                                           },
                                         ),
                                       )),
-                                      DataCell(_buildTableDropdown(log['responded'], (val) {
-                                        setStateDialog(() => log['responded'] = val!);
-                                        _syncDataToCloudAndMemory();
+                                      DataCell(_buildTableDropdown((e['responded'] ?? 'لا').toString(), (val) {
+                                        final v = val ?? 'لا';
+                                        setStateDialog(() {
+                                          e['responded'] = v;
+                                          if (e['is_history'] == true && e['history_item'] is Map) {
+                                            e['history_item']['responded'] = v;
+                                            _recalcLogSummaryFromHistory(Map<String, dynamic>.from(log as Map));
+                                            log['responded'] = v;
+                                          } else {
+                                            log['responded'] = v;
+                                          }
+                                        });
+                                        if (mounted) setState(() {});
+                                        unawaited(_syncDataToCloudAndMemory(targetStudentCode: e['code'].toString()));
                                       })),
-                                      DataCell(_buildTableDropdown(log['attended'], (val) {
-                                        setStateDialog(() => log['attended'] = val!);
-                                        _syncDataToCloudAndMemory();
+                                      DataCell(_buildTableDropdown((e['attended'] ?? 'لا').toString(), (val) {
+                                        final v = val ?? 'لا';
+                                        setStateDialog(() {
+                                          e['attended'] = v;
+                                          if (e['is_history'] == true && e['history_item'] is Map) {
+                                            e['history_item']['attended'] = v;
+                                            _recalcLogSummaryFromHistory(Map<String, dynamic>.from(log as Map));
+                                            log['attended'] = v;
+                                          } else {
+                                            log['attended'] = v;
+                                          }
+                                        });
+                                        if (mounted) setState(() {});
+                                        unawaited(_syncDataToCloudAndMemory(targetStudentCode: e['code'].toString()));
                                       })),
-                                      DataCell(_buildTableDropdown(log['resolved'], (val) {
-                                        setStateDialog(() => log['resolved'] = val!);
-                                        _syncDataToCloudAndMemory();
+                                      DataCell(_buildTableDropdown((e['resolved'] ?? 'لا').toString(), (val) {
+                                        final v = val ?? 'لا';
+                                        setStateDialog(() {
+                                          e['resolved'] = v;
+                                          if (e['is_history'] == true && e['history_item'] is Map) {
+                                            e['history_item']['resolved'] = v;
+                                            _recalcLogSummaryFromHistory(Map<String, dynamic>.from(log as Map));
+                                            log['resolved'] = v;
+                                          } else {
+                                            log['resolved'] = v;
+                                          }
+                                        });
+                                        if (mounted) setState(() {});
+                                        unawaited(_syncDataToCloudAndMemory(targetStudentCode: e['code'].toString()));
                                       })),
                                       DataCell(Center(child: Text('${log['history']?.length ?? log['violation_count'] ?? 1}', style: const TextStyle(color: Color(0xFF34D399), fontWeight: FontWeight.bold, fontSize: 13)))),
                                     ]);
@@ -6676,8 +8242,8 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
   }
 
   Future<void> _exportToPDF(String title, List<dynamic> items) async {
+
     final pdf = pw.Document();
-    // تغيير الخط إلى Amiri لتفادي مشكل الياء والنقطتين
     final font = await PdfGoogleFonts.amiriRegular();
     final boldFont = await PdfGoogleFonts.amiriBold();
 
@@ -6737,9 +8303,9 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
                 var log = e['log'];
                 return [
                   '${log['history']?.length ?? log['violation_count'] ?? 1}',
-                  cleanPdfText(log['resolved'] ?? 'لا'),
-                  cleanPdfText(log['attended'] ?? 'لا'),
-                  cleanPdfText(log['responded'] ?? 'لا'),
+                  cleanPdfText((e['resolved'] ?? log['resolved'] ?? 'لا').toString()),
+                  cleanPdfText((e['attended'] ?? log['attended'] ?? 'لا').toString()),
+                  cleanPdfText((e['responded'] ?? log['responded'] ?? 'لا').toString()),
                   cleanPdfText(e['author'] != null && e['author'].toString().isNotEmpty ? e['author'] : 'الإدارة'),
                   cleanPdfText(e['date']),
                   cleanPdfText(e['violation']),
@@ -6759,7 +8325,7 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
       name: '${title.replaceAll(' ', '_')}.pdf',
     );
   }
-// --- النوافذ التفاعلية الجديدة ---
+
 
   // 1. نافذة المردودية التربوية (تقييم المواكبة)
   void _showPerformanceDialog(BuildContext context, String phoneNumber, String studentName, String studentCode) {
@@ -6794,7 +8360,10 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
               ElevatedButton.icon(
                 onPressed: () {
                   Navigator.pop(ctx);
-                  String msg = 'السلام عليكم، نشكركم على حسن تعاونكم ومواكبتكم المستمرة. لقد لاحظنا تحسناً ملحوظاً في ($selectedOption) الخاص بالتلميذ(ة): $studentName. نرجو الاستمرارية على هذا النهج لضمان مسار دراسي ناجح.';
+                  final stMap = _allStudentsData.firstWhere((s) => s['code'] == studentCode, orElse: () => {});
+                  final isFem = _isStudentFemale(stMap is Map ? stMap : {});
+                  final stLbl = isFem ? 'بالتلميذة' : 'بالتلميذ';
+                  String msg = 'السلام عليكم، نشكركم على حسن تعاونكم ومواكبتكم المستمرة. لقد لاحظنا تحسناً ملحوظاً في ($selectedOption) الخاص $stLbl: $studentName. نرجو الاستمرارية على هذا النهج لضمان مسار دراسي ناجح.';
                   _sendSmsMessage(phoneNumber, msg, studentCode: studentCode, category: 'تقارير التتبع والمردودية');
                 },
                 icon: const Icon(Icons.sms, size: 12, color: Colors.white),
@@ -6804,7 +8373,10 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
               ElevatedButton.icon(
                 onPressed: () {
                   Navigator.pop(ctx);
-                  String msg = 'السلام عليكم، نشكركم على حسن تعاونكم ومواكبتكم المستمرة. لقد لاحظنا تحسناً ملحوظاً في ($selectedOption) الخاص بالتلميذ(ة): $studentName. نرجو الاستمرارية على هذا النهج لضمان مسار دراسي ناجح.';
+                  final stMap = _allStudentsData.firstWhere((s) => s['code'] == studentCode, orElse: () => {});
+                  final isFem = _isStudentFemale(stMap is Map ? stMap : {});
+                  final stLbl = isFem ? 'بالتلميذة' : 'بالتلميذ';
+                  String msg = 'السلام عليكم، نشكركم على حسن تعاونكم ومواكبتكم المستمرة. لقد لاحظنا تحسناً ملحوظاً في ($selectedOption) الخاص $stLbl: $studentName. نرجو الاستمرارية على هذا النهج لضمان مسار دراسي ناجح.';
                   _sendWhatsAppMessage(phoneNumber, msg, studentCode, 'تقارير التتبع والمردودية');
                 },
                 icon: const Icon(Icons.chat, size: 12, color: Colors.white),
@@ -6888,28 +8460,34 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
                   Navigator.pop(ctx);
                   String dateTxt = dateController.text.trim();
                   String timeTxt = timeController.text.isNotEmpty ? 'على الساعة ${timeController.text}' : '';
-                  String escortTxt = escortController.text.isNotEmpty ? 'وقد غادر المؤسسة برفقة: (${escortController.text})' : 'نرجو منكم الحضور الفوري للمؤسسة';
+
                   String ambTxt = ambulanceCalled ? 'نعلمكم أنه تم استدعاء سيارة الإسعاف لضمان التدخل الطبي السريع.' : '';
 
-                  String msg = 'السلام عليكم، نخبركم بوقوع حالة صحية طارئة لابنكم/ابنتكم: $studentName، يوم $dateTxt $timeTxt. $escortTxt. $ambTxt';
-
-                  _sendSmsMessage(phoneNumber, msg, studentCode: studentCode, category: 'ملف الحالات الصحية و الطارئة');
+                  final stMap = _allStudentsData.firstWhere((s) => s['code'] == studentCode, orElse: () => {});
+                  final isFem = _isStudentFemale(stMap is Map ? stMap : {});
+                  final childLbl = isFem ? 'لابنتكم التلميذة' : 'لابنكم التلميذ';
+                  final leftVerb = isFem ? 'غادرت' : 'غادر';
+                  String escortPersonal = escortController.text.isNotEmpty ? 'وقد $leftVerb المؤسسة برفقة: (${escortController.text})' : 'نرجو منكم الحضور الفوري للمؤسسة';
+                  String msg = 'السلام عليكم، نخبركم بوقوع حالة صحية طارئة $childLbl: $studentName، يوم $dateTxt $timeTxt. $escortPersonal. $ambTxt';
+                  _sendSmsMessage(phoneNumber, msg, studentCode: studentCode, category: 'ملف الحالات الصحية والطارئة');
                 },
                 icon: const Icon(Icons.sms, size: 12, color: Colors.white),
                 label: const Text('SMS', style: TextStyle(color: Colors.white)),
                 style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0284C7)),
               ),
-              // 🟢 زر واتساب
               ElevatedButton.icon(
                 onPressed: () {
                   Navigator.pop(ctx);
                   String dateTxt = dateController.text.trim();
                   String timeTxt = timeController.text.isNotEmpty ? 'على الساعة ${timeController.text}' : '';
-                  String escortTxt = escortController.text.isNotEmpty ? 'وقد غادر المؤسسة برفقة: (${escortController.text})' : 'نرجو منكم الحضور الفوري للمؤسسة';
                   String ambTxt = ambulanceCalled ? 'نعلمكم أنه تم استدعاء سيارة الإسعاف لضمان التدخل الطبي السريع.' : '';
-
-                  String msg = 'السلام عليكم، نخبركم بوقوع حالة صحية طارئة لابنكم/ابنتكم: $studentName، يوم $dateTxt $timeTxt. $escortTxt. $ambTxt';
-                  _sendWhatsAppMessage(phoneNumber, msg, studentCode, 'ملف الحالات الصحية و الطارئة');
+                  final stMap = _allStudentsData.firstWhere((s) => s['code'] == studentCode, orElse: () => {});
+                  final isFem = _isStudentFemale(stMap is Map ? stMap : {});
+                  final childLbl = isFem ? 'لابنتكم التلميذة' : 'لابنكم التلميذ';
+                  final leftVerb = isFem ? 'غادرت' : 'غادر';
+                  String escortPersonal = escortController.text.isNotEmpty ? 'وقد $leftVerb المؤسسة برفقة: (${escortController.text})' : 'نرجو منكم الحضور الفوري للمؤسسة';
+                  String msg = 'السلام عليكم، نخبركم بوقوع حالة صحية طارئة $childLbl: $studentName، يوم $dateTxt $timeTxt. $escortPersonal. $ambTxt';
+                  _sendWhatsAppMessage(phoneNumber, msg, studentCode, 'ملف الحالات الصحية والطارئة');
                 },
                 icon: const Icon(Icons.chat, size: 12, color: Colors.white),
                 label: const Text('واتساب', style: TextStyle(color: Colors.white)),
@@ -6969,20 +8547,21 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
                 onPressed: () {
                   Navigator.pop(ctx);
                   String him = isFemale ? 'ها' : 'ه';
-                  String msg = 'السلام عليكم، نلفت انتباهكم الكريم إلى عدم التزام التلميذ(ة): $studentName بقواعد الهندام المدرسي والمظهر اللائق داخل المؤسسة (المخالفة: $selectedUniform). نرجو منكم الحضور أو التواصل معنا لتدارك الأمر لكي لا يتم حرمان$him من ولوج الفصل.';
-                  _sendSmsMessage(phoneNumber, msg, studentCode: studentCode, category: 'ملف المواظبة و السلوك');
+                  String stLbl = isFemale ? 'التلميذة' : 'التلميذ';
+                  String msg = 'السلام عليكم، نلفت انتباهكم الكريم إلى عدم التزام $stLbl: $studentName بقواعد الهندام المدرسي والمظهر اللائق داخل المؤسسة (المخالفة: $selectedUniform). نرجو منكم الحضور أو التواصل معنا لتدارك الأمر لكي لا يتم حرمان$him من ولوج الفصل.';
+                  _sendSmsMessage(phoneNumber, msg, studentCode: studentCode, category: 'ملف المواظبة والسلوك');
                 },
                 icon: const Icon(Icons.sms, size: 12, color: Colors.white),
                 label: const Text('SMS', style: TextStyle(color: Colors.white)),
                 style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0284C7)),
               ),
-              // 🟢 زر واتساب
               ElevatedButton.icon(
                 onPressed: () {
                   Navigator.pop(ctx);
                   String him = isFemale ? 'ها' : 'ه';
-                  String msg = 'السلام عليكم، نلفت انتباهكم الكريم إلى عدم التزام التلميذ(ة): $studentName بقواعد الهندام المدرسي والمظهر اللائق داخل المؤسسة (المخالفة: $selectedUniform). نرجو منكم الحضور أو التواصل معنا لتدارك الأمر لكي لا يتم حرمان$him من ولوج الفصل.';
-                  _sendWhatsAppMessage(phoneNumber, msg, studentCode, 'ملف المواظبة و السلوك');
+                  String stLbl = isFemale ? 'التلميذة' : 'التلميذ';
+                  String msg = 'السلام عليكم، نلفت انتباهكم الكريم إلى عدم التزام $stLbl: $studentName بقواعد الهندام المدرسي والمظهر اللائق داخل المؤسسة (المخالفة: $selectedUniform). نرجو منكم الحضور أو التواصل معنا لتدارك الأمر لكي لا يتم حرمان$him من ولوج الفصل.';
+                  _sendWhatsAppMessage(phoneNumber, msg, studentCode, 'ملف المواظبة والسلوك');
                 },
                 icon: const Icon(Icons.chat, size: 12, color: Colors.white),
                 label: const Text('واتساب', style: TextStyle(color: Colors.white)),
@@ -7000,18 +8579,21 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
     // 🟢 الكود الجديد للتحكم بالرسالة الحرة:
     final TextEditingController freeMsgController = TextEditingController();
 
-    // استخراج بيانات التلميذ من القائمة العامة لمعرفة الجنس والقن السري
     var student = _allStudentsData.firstWhere((s) => s['code'] == studentCode, orElse: () => {});
-    String gender = student['gender']?.toString().trim() ?? 'ذكر';
-    bool isFemale = gender == 'انثى' || gender == 'أنثى';
+    bool isFemale = _isStudentFemale(student is Map ? student : {});
     String passTuteur = student['massar_pass_tuteur']?.toString() ?? 'XXXXX';
     String passEleve = student['massar_pass_eleve']?.toString() ?? 'XXXXX';
 
     String son = isFemale ? 'ابنتكم' : 'ابنكم';
+    String stLabel = isFemale ? 'التلميذة' : 'التلميذ';
+    String forStLabel = isFemale ? 'للتلميذة' : 'للتلميذ';
     String him = isFemale ? 'ها' : 'ه';
     String caught = isFemale ? 'متلبسة' : 'متلبساً';
     String absent = isFemale ? 'تتخلف' : 'يتخلف';
     String didnt = isFemale ? 'لم تقم' : 'لم يقم';
+    String doesNotWrite = isFemale ? 'لا تقوم' : 'لا يقوم';
+    String notJoined = isFemale ? 'لم تلتحق' : 'لم يلتحق';
+    String resortVerb = isFemale ? 'وتلجأ' : 'ويلجأ';
 
     showModalBottomSheet(
       context: context,
@@ -7109,10 +8691,10 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
                   ),
                   const Divider(color: Color(0xFF374151)),
 
-                 const Padding(padding: EdgeInsets.symmetric(vertical: 8.0), child: Text('🔴 1. ملف المواظبة و السلوك:', style: TextStyle(color: Color(0xFFF87171), fontSize: 13, fontWeight: FontWeight.bold))),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف المواظبة و السلوك', '📱 حيازة الهاتف النقال', 'السلام عليكم، نلفت انتباهكم الكريم إلى أن $son التلميذ(ة): $studentName تم ضبط$him $caught بحيازة واستخدام الهاتف النقال داخل المؤسسة. الهاتف محجوز لدى الإدارة، ونطلب منكم الحضور الشخصي لمعالجة الأمر.'),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف المواظبة و السلوك', '🔇 التشويش وإثارة الفوضى', 'السلام عليكم، نلفت انتباهكم إلى قيام $son التلميذ(ة): $studentName بالتشويش وإثارة الفوضى المتعمدة. نطلب منكم الحضور للمؤسسة لاتخاذ الإجراءات التأديبية.'),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف المواظبة و السلوك', '⏰ التماطل والاختباء', 'السلام عليكم، نخبركم بأن $son التلميذ(ة): $studentName $absent بصفة متكررة عن الدخول للقسم ويلجأ للتماطل والاختباء. نرجو حضوركم لمعالجة الوضع.'),
+                  const Padding(padding: EdgeInsets.symmetric(vertical: 8.0), child: Text('🔴 1. ملف المواظبة والسلوك:', style: TextStyle(color: Color(0xFFF87171), fontSize: 13, fontWeight: FontWeight.bold))),
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف المواظبة والسلوك', '📱 حيازة الهاتف النقال', 'السلام عليكم، نلفت انتباهكم الكريم إلى أن $son $stLabel: $studentName تم ضبط$him $caught بحيازة واستخدام الهاتف النقال داخل المؤسسة. الهاتف محجوز لدى الإدارة، ونطلب منكم الحضور الشخصي لمعالجة الأمر.'),
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف المواظبة والسلوك', '🔇 التشويش وإثارة الفوضى', 'السلام عليكم، نلفت انتباهكم إلى قيام $son $stLabel: $studentName بالتشويش وإثارة الفوضى المتعمدة. نطلب منكم الحضور للمؤسسة لاتخاذ الإجراءات التأديبية.'),
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف المواظبة والسلوك', '⏰ التماطل والاختباء', 'السلام عليكم، نخبركم بأن $son $stLabel: $studentName $absent بصفة متكررة عن الدخول للقسم $resortVerb للتماطل والاختباء. نرجو حضوركم لمعالجة الوضع.'),
                   ListTile(
                     title: const Text('🧢 مخالفة الهندام (تحديد نوع المخالفة)', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
                     subtitle: const Text('انقر لاختيار نوع المخالفة وإرسال الإشعار', style: TextStyle(color: Colors.white70, fontSize: 10)),
@@ -7122,26 +8704,26 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
                     onTap: () { Navigator.pop(context); _showUniformViolationDialog(context, phoneNumber, studentName, studentCode, isFemale); },
                   ),
                   const SizedBox(height: 4),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف المواظبة و السلوك', '📚 الأدوات والواجبات', 'السلام عليكم، نلفت انتباهكم إلى أن $son التلميذ(ة): $studentName $didnt بإحضار الأدوات الدراسية أو إنجاز الواجبات. نطلب منكم الحضور للتواصل معنا.'),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف المواظبة و السلوك', '✍️ عدم كتابة الدروس', 'السلام عليكم، نود إخباركم بأن $son التلميذ(ة): $studentName لا يقوم بكتابة الدروس. نطلب منكم الحضور للمؤسسة لمناقشة الأمر.'),
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف المواظبة والسلوك', '📚 الأدوات والواجبات', 'السلام عليكم، نلفت انتباهكم إلى أن $son $stLabel: $studentName $didnt بإحضار الأدوات الدراسية أو إنجاز الواجبات. نطلب منكم الحضور للتواصل معنا.'),
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف المواظبة والسلوك', '✍️ عدم كتابة الدروس', 'السلام عليكم، نود إخباركم بأن $son $stLabel: $studentName $doesNotWrite بكتابة الدروس. نطلب منكم الحضور للمؤسسة لمناقشة الأمر.'),
 
                   const Divider(color: Color(0xFF374151)),
-                  const Padding(padding: EdgeInsets.symmetric(vertical: 8.0), child: Text('🟡 2. ملف الغياب و التاخر المتكرر:', style: TextStyle(color: Color(0xFFFBBF24), fontSize: 13, fontWeight: FontWeight.bold))),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الغياب و التاخر المتكرر', '⚠️ إشعار بالتأخر المتكرر', 'السلام عليكم، نلفت انتباهكم الكريم بخصوص التأخر المتكرر للتلميذ(ة): $studentName. نرجو منكم تتبع المواظبة.'),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الغياب و التاخر المتكرر', '📝 إشعار بالغياب اليومي', 'السلام عليكم، نخبركم بتسجيل غياب التلميذ(ة): $studentName عن الحصص الدراسية لهذا اليوم. نرجو منكم تبرير الغياب.'),
+                  const Padding(padding: EdgeInsets.symmetric(vertical: 8.0), child: Text('🟡 2. ملف الغياب والتأخر المتكرر:', style: TextStyle(color: Color(0xFFFBBF24), fontSize: 13, fontWeight: FontWeight.bold))),
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الغياب والتأخر المتكرر', '⚠️ إشعار بالتأخر المتكرر', 'السلام عليكم، نلفت انتباهكم الكريم بخصوص التأخر المتكرر $forStLabel: $studentName. نرجو منكم تتبع المواظبة.'),
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الغياب والتأخر المتكرر', '📝 إشعار بالغياب اليومي', 'السلام عليكم، نخبركم بتسجيل غياب $son $stLabel: $studentName عن الحصص الدراسية لهذا اليوم. نرجو منكم تبرير الغياب.'),
 
                   const Divider(color: Color(0xFF374151)),
-                  const Padding(padding: EdgeInsets.symmetric(vertical: 8.0), child: Text('📄 3. ملف الالتزامات و الاشعارات:', style: TextStyle(color: Color(0xFF60A5FA), fontSize: 13, fontWeight: FontWeight.bold))),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الالتزامات و الاشعارات', '🤝 التزام بحسن السلوك', 'السلام عليكم، نظراً للتجاوزات السلوكية للتلميذ(ة): $studentName، المرجو حضور ولي الأمر لتوقيع إلتزام بحسن السلوك.'),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الالتزامات و الاشعارات', '⏰ التزام بالمواظبة', 'السلام عليكم، نظراً لتكرار غياب وتأخر التلميذ(ة): $studentName، المرجو حضور ولي الأمر لتوقيع إلتزام بالمواظبة.'),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الالتزامات و الاشعارات', '🚨 إشعار بعدم الالتحاق', 'السلام عليكم، نخبركم بأن التلميذ(ة): $studentName لم يلتحق بالدراسة بعد. نرجو منكم الحضور للوقوف على الأسباب.'),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الالتزامات و الاشعارات', '⚠️ إشعار بالانقطاع', 'السلام عليكم، نظراً لتخلف وانقطاع التلميذ(ة): $studentName، نبلغكم بتسجيل حالة انقطاع مؤقت. يرجى الحضور لتسوية الوضعية.'),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الالتزامات و الاشعارات', '❌ إشعار بالتشطيب', 'السلام عليكم، نظراً للغياب المتكرر واستنفاد المساطر، تم إصدار إشعار بالتشطيب من اللوائح المدرسية للتلميذ(ة): $studentName.'),
+                  const Padding(padding: EdgeInsets.symmetric(vertical: 8.0), child: Text('📄 3. ملف الالتزامات والإشعارات:', style: TextStyle(color: Color(0xFF60A5FA), fontSize: 13, fontWeight: FontWeight.bold))),
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الالتزامات والإشعارات', '🤝 التزام بحسن السلوك', 'السلام عليكم، نظراً للتجاوزات السلوكية $forStLabel: $studentName، المرجو حضور ولي الأمر لتوقيع إلتزام بحسن السلوك.'),
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الالتزامات والإشعارات', '⏰ التزام بالمواظبة', 'السلام عليكم، نظراً لتكرار غياب وتأخر $son $stLabel: $studentName، المرجو حضور ولي الأمر لتوقيع إلتزام بالمواظبة.'),
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الالتزامات والإشعارات', '🚨 إشعار بعدم الالتحاق', 'السلام عليكم، نخبركم بأن $son $stLabel: $studentName $notJoined بالدراسة بعد. نرجو منكم الحضور للوقوف على الأسباب.'),
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الالتزامات والإشعارات', '⚠️ إشعار بالانقطاع', 'السلام عليكم، نظراً لتخلف وانقطاع $son $stLabel: $studentName، نبلغكم بتسجيل حالة انقطاع مؤقت. يرجى الحضور لتسوية الوضعية.'),
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الالتزامات والإشعارات', '❌ إشعار بالتشطيب', 'السلام عليكم، نظراً للغياب المتكرر واستنفاد المساطر، تم إصدار إشعار بالتشطيب من اللوائح المدرسية $forStLabel: $studentName.'),
 
                   const Divider(color: Color(0xFF374151)),
-                  const Padding(padding: EdgeInsets.symmetric(vertical: 8.0), child: Text('🟢 4. ملف الحالات الصحية و الطارئة:', style: TextStyle(color: Color(0xFF34D399), fontSize: 13, fontWeight: FontWeight.bold))),
+                  const Padding(padding: EdgeInsets.symmetric(vertical: 8.0), child: Text('🟢 4. ملف الحالات الصحية والطارئة:', style: TextStyle(color: Color(0xFF34D399), fontSize: 13, fontWeight: FontWeight.bold))),
                   ListTile(
-                    title: const Text('🏥 استفسار حالة مرضية / صحية طارئة', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                    title: const Text('🏥 استفسار حالة مرضية / صحية', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
                     subtitle: const Text('انقر لتوثيق التفاصيل (وقت، مرافق، إسعاف)', style: TextStyle(color: Colors.white70, fontSize: 10)),
                     trailing: const Icon(Icons.local_hospital, color: Color(0xFF34D399)),
                     tileColor: const Color(0xFF374151),
@@ -7149,18 +8731,16 @@ String? localTuteurStatus = prefs.getString('saved_tuteur_status_${_schoolCode}_
                     onTap: () { Navigator.pop(context); _showHealthEmergencyDialog(context, phoneNumber, studentName, studentCode); },
                   ),
                   const SizedBox(height: 4),
-                  // إشعار تحديث الملف الصحي يُصنف كـ إشعارات عامة لكي لا يظهر في الأرشيف الفردي للمخالفات
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الحالات الصحية و الطارئة', '📋 تحديث الملف الصحي', 'السلام عليكم. في إطار حرص المؤسسة على أبنائكم، نرجو من أولياء أمور التلاميذ الذين يعانون من حالة صحية (إعاقة، مرض مزمن...) التواصل مع الإدارة لإيداع الوثائق الطبية لتحيين ملفاتهم.'),
-
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف الحالات الصحية والطارئة', '📋 تحديث الملف الصحي', 'السلام عليكم. في إطار حرص المؤسسة على أبنائكم، نرجو من أولياء أمور التلاميذ الذين يعانون من حالة صحية (إعاقة، مرض مزمن...) التواصل مع الإدارة لإيداع الوثائق الطبية لتحيين ملفاتهم.'),
 
                   const Divider(color: Color(0xFF374151)),
-                  const Padding(padding: EdgeInsets.symmetric(vertical: 8.0), child: Text('🔵 5. ملف التسجيل و اداء الواجبات:', style: TextStyle(color: Color(0xFFC084FC), fontSize: 13, fontWeight: FontWeight.bold))),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف التسجيل و اداء الواجبات', '📋 تذكير بوثائق التسجيل والخلاص', 'السلام عليكم، المرجو التأكد من استكمال ملف وثائق التسجيل والتأمين للتلميذ(ة): $studentName في أقرب الآجال.'),
+                  const Padding(padding: EdgeInsets.symmetric(vertical: 8.0), child: Text('🔵 5. ملف التسجيل وأداء الواجبات:', style: TextStyle(color: Color(0xFFC084FC), fontSize: 13, fontWeight: FontWeight.bold))),
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف التسجيل وأداء الواجبات', '📋 تذكير بوثائق التسجيل والخلاص', 'السلام عليكم، المرجو التأكد من استكمال ملف وثائق التسجيل والتأمين $forStLabel: $studentName في أقرب الآجال.'),
 
                   const Divider(color: Color(0xFF374151)),
                   const Padding(padding: EdgeInsets.symmetric(vertical: 8.0), child: Text('🔑 6. ملف القن السري (مسار):', style: TextStyle(color: Color(0xFFFDE047), fontSize: 13, fontWeight: FontWeight.bold))),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'إشعارات عامة', '🔒 بيانات ولوج الولي', '''السلام عليكم، ولي أمر التلميذ(ة): $studentName. 
-إليك معلومات الولوج الخاصة بك لتتبع مسار ابنكم(تكم):
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف القن السري (مسار)', '🔒 بيانات ولوج الولي', '''السلام عليكم، ولي أمر $stLabel: $studentName.
+إليك معلومات الولوج الخاصة بك لتتبع مسار $son:
 
 🔗 الرابط: https://moutamadris.men.gov.ma/waliye/Account
 
@@ -7171,8 +8751,8 @@ $studentCode@taalim.ma
 $passTuteur
 
 المرجو الاحتفاظ بهذه البيانات سرا وعدم مشاركتها.'''),
-                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'إشعارات عامة', '🔒 بيانات ولوج التلميذ', '''السلام عليكم، ولي أمر التلميذ(ة): $studentName. 
-إليك معلومات الولوج الخاصة بالتلميذ(ة):
+                  _buildWhatsAppOption(context, phoneNumber, studentName, studentCode, 'ملف القن السري (مسار)', '🔒 بيانات ولوج التلميذ', '''السلام عليكم، ولي أمر $stLabel: $studentName.
+إليك معلومات الولوج الخاصة ب$stLabel:
 
 🔗 الرابط: https://moutamadris.men.gov.ma/moutamadris/Account
 
@@ -7434,19 +9014,35 @@ $passEleve
 
                           return CheckboxListTile(
                             title: Text(tName, style: const TextStyle(color: Colors.white, fontSize: 12)),
-                            subtitle: Text('$tSubj | ${hasPhone ? '📱 $phone' : '❌ بدون هاتف'}', style: TextStyle(color: hasPhone ? const Color(0xFF34D399) : Colors.red, fontSize: 10)),
+                            subtitle: Wrap(
+                              spacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Text(
+                                  '$tSubj | ',
+                                  style: TextStyle(
+                                    color: hasPhone ? const Color(0xFF34D399) : Colors.red,
+                                    fontSize: 10,
+                                  ),
+                                ),
+                                hasPhone
+                                    ? SmartPhoneText(
+                                  phone: phone,
+                                  copyLabel: 'هاتف الأستاذ(ة)',
+                                  style: const TextStyle(
+                                    color: Color(0xFF34D399),
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                )
+                                    : const Text(
+                                  '❌ بدون هاتف',
+                                  style: TextStyle(color: Colors.red, fontSize: 10),
+                                ),
+                              ],
+                            ),
                             value: isChecked,
                             activeColor: const Color(0xFF10B981),
-                            secondary: hasPhone ? IconButton(
-                              icon: const Icon(Icons.phone, color: Color(0xFF38BDF8), size: 20),
-                              tooltip: 'اتصال مباشر',
-                              onPressed: () {
-                                final cleanTel = _cleanPhoneForCallOrSms(phone);
-                                if (cleanTel.isNotEmpty) {
-                                  _launchExternalFast(Uri(scheme: 'tel', path: cleanTel));
-                                }
-                              },
-                            ) : null,
 
                             onChanged: hasPhone ? (val) {
                               setDialogState(() {
@@ -7695,12 +9291,8 @@ $passEleve
       textDirection: TextDirection.rtl,
       child: Scaffold(
         body: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              colors: [Color(0xFF1E1B4B), Color(0xFF111827)],
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-            ),
+          decoration: BoxDecoration(
+            gradient: AppThemeHelper.pageGradient(context),
           ),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
@@ -8053,56 +9645,49 @@ $passEleve
                                               required TextStyle style,
                                               bool isLtrCode = false,
                                             }) {
-                                              final bool isDesktop = kIsWeb || Platform.isWindows || Platform.isMacOS || Platform.isLinux;
-                                              if (isDesktop) {
-                                                return Padding(
-                                                  padding: const EdgeInsets.symmetric(vertical: 2),
-                                                  child: Row(
-                                                    mainAxisSize: MainAxisSize.min,
-                                                    children: [
-                                                      Text(prefixLabel, style: style),
-                                                      Flexible(
-                                                        child: Directionality(
-                                                          textDirection: isLtrCode ? TextDirection.ltr : TextDirection.rtl,
-                                                          child: SelectableText(valueText, style: style, maxLines: 1),
-                                                        ),
-                                                      ),
-                                                    ],
-                                                  ),
-                                                );
+                                              void copyNow() {
+                                                if (valueText.trim().isEmpty) return;
+                                                Clipboard.setData(ClipboardData(text: valueText.trim()));
+                                                HapticFeedback.lightImpact();
+                                                if (mounted) {
+                                                  ScaffoldMessenger.of(context).showSnackBar(
+                                                    SnackBar(
+                                                      content: Text('$snackMessage ($valueText)'),
+                                                      backgroundColor: const Color(0xFF15803D),
+                                                      duration: const Duration(seconds: 2),
+                                                    ),
+                                                  );
+                                                }
                                               }
-                                              return GestureDetector(
-                                                behavior: HitTestBehavior.opaque,
-                                                onLongPressStart: (_) {
-                                                  _copyHoldTimer?.cancel();
-                                                  if (valueText.trim().isEmpty) return;
-                                                  HapticFeedback.selectionClick();
-                                                  _copyHoldTimer = Timer(const Duration(milliseconds: 1200), () {
-                                                    Clipboard.setData(ClipboardData(text: valueText.trim()));
-                                                    HapticFeedback.mediumImpact();
-                                                    if (mounted) {
-                                                      ScaffoldMessenger.of(context).showSnackBar(
-                                                        SnackBar(content: Text('$snackMessage ($valueText)'), backgroundColor: const Color(0xFF15803D)),
-                                                      );
-                                                    }
-                                                  });
-                                                },
-                                                onLongPressEnd: (_) => _copyHoldTimer?.cancel(),
-                                                onLongPressCancel: () => _copyHoldTimer?.cancel(),
-                                                child: Padding(
-                                                  padding: const EdgeInsets.symmetric(vertical: 3),
-                                                  child: Row(
-                                                    mainAxisSize: MainAxisSize.min,
-                                                    children: [
-                                                      Text(prefixLabel, style: style),
-                                                      Flexible(
+
+                                              return Padding(
+                                                padding: const EdgeInsets.symmetric(vertical: 2),
+                                                child: Row(
+                                                  mainAxisSize: MainAxisSize.min,
+                                                  children: [
+                                                    Text(prefixLabel, style: style),
+                                                    Flexible(
+                                                      child: InkWell(
+                                                        onTap: isLtrCode ? copyNow : null,
                                                         child: Directionality(
                                                           textDirection: isLtrCode ? TextDirection.ltr : TextDirection.rtl,
-                                                          child: Text(valueText, style: style),
+                                                          child: SelectableText(
+                                                            valueText,
+                                                            style: style,
+                                                            maxLines: 1,
+                                                            onTap: isLtrCode ? copyNow : null,
+                                                          ),
                                                         ),
                                                       ),
+                                                    ),
+                                                    if (isLtrCode && valueText.trim().isNotEmpty) ...[
+                                                      const SizedBox(width: 4),
+                                                      InkWell(
+                                                        onTap: copyNow,
+                                                        child: const Icon(Icons.copy, size: 14, color: Color(0xFFFDE047)),
+                                                      ),
                                                     ],
-                                                  ),
+                                                  ],
                                                 ),
                                               );
                                             }
@@ -8171,37 +9756,31 @@ $passEleve
                                         ),
                                     ],
                                   ),
-                                  InkWell(
-                                    onTap: () => _makePhoneCallWithCounter(_selectedStudentDetails!['tuteur_phone'] ?? '', _selectedStudentDetails!['code'] ?? ''),
-                                    onLongPress: () {
-                                      String phone = _selectedStudentDetails!['tuteur_phone'] ?? '';
-                                      if (phone.isNotEmpty && phone != 'غير متوفر') {
-                                        Clipboard.setData(ClipboardData(text: phone));
-                                        ScaffoldMessenger.of(context).showSnackBar(
-                                          const SnackBar(content: Text('📋 تم نسخ رقم هاتف الوصي بنجاح')),
-                                        );
-                                      }
-                                    },
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(vertical: 2.0),
-                                      child: Row(
-                                        children: [
-                                          const Text('📞 هاتف الوصي: ', style: TextStyle(color: Colors.white70, fontSize: 11)),
-                                          Text(
-                                            _selectedStudentDetails!['tuteur_phone'] ?? 'غير متوفر',
-                                            style: TextStyle(
-                                                color: _selectedStudentDetails!['tuteur_phone'] == 'غير متوفر' ? Colors.grey : const Color(0xFF38BDF8),
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 12,
-                                                decoration: _selectedStudentDetails!['tuteur_phone'] == 'غير متوفر' ? TextDecoration.none : TextDecoration.underline
+                                  Builder(
+                                    builder: (_) {
+                                      final tPhone = (_selectedStudentDetails!['tuteur_phone'] ?? 'غير متوفر').toString();
+                                      final stCode = (_selectedStudentDetails!['code'] ?? '').toString();
+                                      return Padding(
+                                        padding: const EdgeInsets.symmetric(vertical: 2.0),
+                                        child: Row(
+                                          children: [
+                                            const Text('📞 هاتف الوصي: ', style: TextStyle(color: Colors.white70, fontSize: 11)),
+                                            Flexible(
+                                              child: SmartPhoneText(
+                                                phone: tPhone,
+                                                copyLabel: 'هاتف الوصي',
+                                                onCallTriggered: () => _recordStudentCallCounter(tPhone, stCode),
+                                                style: const TextStyle(
+                                                  color: Color(0xFF38BDF8),
+                                                  fontWeight: FontWeight.bold,
+                                                  fontSize: 12,
+                                                ),
+                                              ),
                                             ),
-                                          ),
-                                          const SizedBox(width: 4),
-                                          if (_selectedStudentDetails!['tuteur_phone'] != 'غير متوفر')
-                                            const Icon(Icons.phone, size: 12, color: Color(0xFF38BDF8)),
-                                        ],
-                                      ),
-                                    ),
+                                          ],
+                                        ),
+                                      );
+                                    },
                                   ),
                                   Text('💼 المهنة: ${_selectedStudentDetails!['profession'] ?? 'غير محدد'}', style: const TextStyle(color: Colors.white, fontSize: 12)),
                                   Text('🏠 العنوان: ${_selectedStudentDetails!['address'] ?? 'غير محدد'}', style: const TextStyle(color: Colors.white, fontSize: 12)),
@@ -8227,37 +9806,31 @@ $passEleve
                                         ),
                                     ],
                                   ),
-                                  InkWell(
-                                    onTap: () => _makePhoneCallWithCounter(_selectedStudentDetails!['father_phone'] ?? '', _selectedStudentDetails!['code'] ?? ''),
-                                    onLongPress: () {
-                                      String phone = _selectedStudentDetails!['father_phone'] ?? '';
-                                      if (phone.isNotEmpty && phone != 'غير متوفر') {
-                                        Clipboard.setData(ClipboardData(text: phone));
-                                        ScaffoldMessenger.of(context).showSnackBar(
-                                          const SnackBar(content: Text('📋 تم نسخ رقم هاتف الأب بنجاح')),
-                                        );
-                                      }
-                                    },
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(vertical: 2.0),
-                                      child: Row(
-                                        children: [
-                                          const Text('📞 هاتف الأب: ', style: TextStyle(color: Colors.white70, fontSize: 11)),
-                                          Text(
-                                            _selectedStudentDetails!['father_phone'] ?? 'غير متوفر',
-                                            style: TextStyle(
-                                                color: _selectedStudentDetails!['father_phone'] == 'غير متوفر' ? Colors.grey : const Color(0xFF38BDF8),
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 12,
-                                                decoration: _selectedStudentDetails!['father_phone'] == 'غير متوفر' ? TextDecoration.none : TextDecoration.underline
+                                  Builder(
+                                    builder: (_) {
+                                      final fPhone = (_selectedStudentDetails!['father_phone'] ?? 'غير متوفر').toString();
+                                      final stCode = (_selectedStudentDetails!['code'] ?? '').toString();
+                                      return Padding(
+                                        padding: const EdgeInsets.symmetric(vertical: 2.0),
+                                        child: Row(
+                                          children: [
+                                            const Text('📞 هاتف الأب: ', style: TextStyle(color: Colors.white70, fontSize: 11)),
+                                            Flexible(
+                                              child: SmartPhoneText(
+                                                phone: fPhone,
+                                                copyLabel: 'هاتف الأب',
+                                                onCallTriggered: () => _recordStudentCallCounter(fPhone, stCode),
+                                                style: const TextStyle(
+                                                  color: Color(0xFF38BDF8),
+                                                  fontWeight: FontWeight.bold,
+                                                  fontSize: 12,
+                                                ),
+                                              ),
                                             ),
-                                          ),
-                                          const SizedBox(width: 4),
-                                          if (_selectedStudentDetails!['father_phone'] != 'غير متوفر')
-                                            const Icon(Icons.phone, size: 12, color: Color(0xFF38BDF8)),
-                                        ],
-                                      ),
-                                    ),
+                                          ],
+                                        ),
+                                      );
+                                    },
                                   ),
 
                                   const Divider(color: Color(0xFF374151)),
@@ -8281,37 +9854,31 @@ $passEleve
                                         ),
                                     ],
                                   ),
-                                  InkWell(
-                                    onTap: () => _makePhoneCallWithCounter(_selectedStudentDetails!['mother_phone'] ?? '', _selectedStudentDetails!['code'] ?? ''),
-                                    onLongPress: () {
-                                      String phone = _selectedStudentDetails!['mother_phone'] ?? '';
-                                      if (phone.isNotEmpty && phone != 'غير متوفر') {
-                                        Clipboard.setData(ClipboardData(text: phone));
-                                        ScaffoldMessenger.of(context).showSnackBar(
-                                          const SnackBar(content: Text('📋 تم نسخ رقم هاتف الأم بنجاح')),
-                                        );
-                                      }
-                                    },
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(vertical: 2.0),
-                                      child: Row(
-                                        children: [
-                                          const Text('📞 هاتف الأم: ', style: TextStyle(color: Colors.white70, fontSize: 11)),
-                                          SelectableText(
-                                            _selectedStudentDetails!['mother_phone'] ?? 'غير متوفر',
-                                            style: TextStyle(
-                                                color: _selectedStudentDetails!['mother_phone'] == 'غير متوفر' ? Colors.grey : const Color(0xFF38BDF8),
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 12,
-                                                decoration: _selectedStudentDetails!['mother_phone'] == 'غير متوفر' ? TextDecoration.none : TextDecoration.underline
+                                  Builder(
+                                    builder: (_) {
+                                      final mPhone = (_selectedStudentDetails!['mother_phone'] ?? 'غير متوفر').toString();
+                                      final stCode = (_selectedStudentDetails!['code'] ?? '').toString();
+                                      return Padding(
+                                        padding: const EdgeInsets.symmetric(vertical: 2.0),
+                                        child: Row(
+                                          children: [
+                                            const Text('📞 هاتف الأم: ', style: TextStyle(color: Colors.white70, fontSize: 11)),
+                                            Flexible(
+                                              child: SmartPhoneText(
+                                                phone: mPhone,
+                                                copyLabel: 'هاتف الأم',
+                                                onCallTriggered: () => _recordStudentCallCounter(mPhone, stCode),
+                                                style: const TextStyle(
+                                                  color: Color(0xFF38BDF8),
+                                                  fontWeight: FontWeight.bold,
+                                                  fontSize: 12,
+                                                ),
+                                              ),
                                             ),
-                                          ),
-                                          const SizedBox(width: 4),
-                                          if (_selectedStudentDetails!['mother_phone'] != 'غير متوفر')
-                                            const Icon(Icons.phone, size: 12, color: Color(0xFF38BDF8)),
-                                        ],
-                                      ),
-                                    ),
+                                          ],
+                                        ),
+                                      );
+                                    },
                                   ),
 
                                   const Divider(color: Color(0xFF374151)),
@@ -8338,67 +9905,141 @@ $passEleve
                                           ],
                                         ),
                                         const Divider(color: Color(0xFF4B5563)),
-                                        const Text('📋 تتبع الحالة والتسوية الإدارية:', style: TextStyle(color: Color(0xFFFDE047), fontWeight: FontWeight.bold, fontSize: 12)),
+                                        const Text('📋 تتبع الحالة والتسوية الإدارية (حسب كل إشعار):', style: TextStyle(color: Color(0xFFFDE047), fontWeight: FontWeight.bold, fontSize: 12)),
                                         const SizedBox(height: 6),
+                                        Builder(
+                                          builder: (_) {
+                                            final stCode = (_selectedStudentDetails!['code'] ?? '').toString();
+                                            final List<dynamic> histList = List<dynamic>.from(log['history'] ?? []);
+                                            final List<Map<String, dynamic>> validHist = [];
+                                            for (int i = 0; i < histList.length; i++) {
+                                              if (histList[i] is! Map) continue;
+                                              final m = Map<String, dynamic>.from(histList[i] as Map);
+                                              if ((m['date'] ?? '').toString().trim() == 'سجل مسترجع') continue;
+                                              _ensureHistoryItemFields(m, stCode, i, Map<String, dynamic>.from(log as Map));
+                                              histList[i] = m;
+                                              validHist.add(m);
+                                            }
+                                            log['history'] = histList;
 
-                                        Row(
-                                          children: [
-                                            const Expanded(flex: 3, child: Text('• هل تجاوب ولي الأمر؟', style: TextStyle(fontSize: 11, color: Colors.white70))),
-                                            Expanded(
-                                              flex: 2,
-                                              child: DropdownButtonFormField<String>(
-                                                initialValue: log['responded'] == 'نعم' ? 'نعم' : 'لا',
-                                                dropdownColor: const Color(0xFF374151),
-                                                decoration: const InputDecoration(isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 4)),
-                                                items: ['نعم', 'لا'].map((val) => DropdownMenuItem(value: val, child: Text(val, style: const TextStyle(fontSize: 11)))).toList(),
-                                                onChanged: (val) {
-                                                  log['responded'] = val!;
-                                                  setState(() {});
-                                                  unawaited(_syncDataToCloudAndMemory(targetStudentCode: _selectedStudentDetails!['code']));
-                                                },
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 4),
-                                        Row(
-                                          children: [
-                                            const Expanded(flex: 3, child: Text('• هل حضر للمؤسسة؟', style: TextStyle(fontSize: 11, color: Colors.white70))),
-                                            Expanded(
-                                              flex: 2,
-                                              child: DropdownButtonFormField<String>(
-                                                initialValue: log['attended'] == 'نعم' ? 'نعم' : 'لا',
-                                                dropdownColor: const Color(0xFF374151),
-                                                decoration: const InputDecoration(isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 4)),
-                                                items: ['نعم', 'لا'].map((val) => DropdownMenuItem(value: val, child: Text(val, style: const TextStyle(fontSize: 11)))).toList(),
-                                                onChanged: (val) {
-                                                  log['attended'] = val!;
-                                                  setState(() {});
-                                                  unawaited(_syncDataToCloudAndMemory(targetStudentCode: _selectedStudentDetails!['code']));
-                                                },
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 4),
-                                        Row(
-                                          children: [
-                                            const Expanded(flex: 3, child: Text('• هل تم حل المشكل؟', style: TextStyle(fontSize: 11, color: Colors.white70))),
-                                            Expanded(
-                                              flex: 2,
-                                              child: DropdownButtonFormField<String>(
-                                                initialValue: log['resolved'] == 'نعم' ? 'نعم' : 'لا',
-                                                dropdownColor: const Color(0xFF374151),
-                                                decoration: const InputDecoration(isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 4)),
-                                                items: ['نعم', 'لا'].map((val) => DropdownMenuItem(value: val, child: Text(val, style: const TextStyle(fontSize: 11)))).toList(),
-                                                onChanged: (val) {
-                                                  log['resolved'] = val!;
-                                                  setState(() {});
-                                                  unawaited(_syncDataToCloudAndMemory(targetStudentCode: _selectedStudentDetails!['code']));
-                                                },
-                                              ),
-                                            ),
-                                          ],
+                                            if (validHist.isEmpty) {
+                                              return const Text(
+                                                'لم يُرسل أي إشعار بعد لهذا التلميذ.',
+                                                style: TextStyle(color: Colors.white54, fontSize: 11),
+                                              );
+                                            }
+
+                                            final activeItem = validHist.firstWhere(
+                                                  (it) => it['notification_id'] == _selectedTrackingNotifId,
+                                              orElse: () => validHist.last,
+                                            );
+                                            final activeId = activeItem['notification_id'].toString();
+
+                                            void updateNotifField(String field, String value) {
+                                              for (int i = 0; i < histList.length; i++) {
+                                                if (histList[i] is Map &&
+                                                    histList[i]['notification_id'] == activeId) {
+                                                  final updated = Map<String, dynamic>.from(histList[i] as Map);
+                                                  updated[field] = value;
+                                                  histList[i] = updated;
+                                                  break;
+                                                }
+                                              }
+                                              log['history'] = histList;
+                                              _recalcLogSummaryFromHistory(Map<String, dynamic>.from(log as Map));
+                                              log[field] = value;
+                                              setState(() {});
+                                              unawaited(_syncDataToCloudAndMemory(targetStudentCode: stCode));
+                                            }
+
+                                            return Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
+                                              children: [
+                                                DropdownButtonFormField<String>(
+                                                  key: ValueKey('track_sel_${stCode}_$activeId'),
+                                                  initialValue: activeId,
+                                                  isExpanded: true,
+                                                  dropdownColor: const Color(0xFF1F2937),
+                                                  style: const TextStyle(color: Colors.white, fontSize: 11),
+                                                  decoration: const InputDecoration(
+                                                    labelText: 'اختر الإشعار المراد تتبعه',
+                                                    labelStyle: TextStyle(color: Color(0xFF38BDF8), fontSize: 10.5),
+                                                    filled: true,
+                                                    fillColor: Color(0xFF111827),
+                                                    isDense: true,
+                                                    border: OutlineInputBorder(),
+                                                  ),
+                                                  items: validHist.reversed.map((it) {
+                                                    final d = (it['sent_at'] ?? it['date'] ?? '').toString();
+                                                    final cat = (it['category'] ?? '').toString();
+                                                    final rawV = (it['violation'] ?? '').toString().replaceAll('\n', ' ');
+                                                    final shortV = rawV.length > 35 ? '${rawV.substring(0, 35)}…' : rawV;
+                                                    return DropdownMenuItem<String>(
+                                                      value: it['notification_id'].toString(),
+                                                      child: Text(
+                                                        '[$d] $cat — $shortV',
+                                                        overflow: TextOverflow.ellipsis,
+                                                      ),
+                                                    );
+                                                  }).toList(),
+                                                  onChanged: (val) {
+                                                    setState(() => _selectedTrackingNotifId = val);
+                                                  },
+                                                ),
+                                                const SizedBox(height: 6),
+                                                Row(
+                                                  children: [
+                                                    const Expanded(flex: 3, child: Text('• هل تجاوب ولي الأمر؟', style: TextStyle(fontSize: 11, color: Colors.white70))),
+                                                    Expanded(
+                                                      flex: 2,
+                                                      child: DropdownButtonFormField<String>(
+                                                        key: ValueKey('resp_$activeId'),
+                                                        initialValue: activeItem['responded'] == 'نعم' ? 'نعم' : 'لا',
+                                                        dropdownColor: const Color(0xFF374151),
+                                                        decoration: const InputDecoration(isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 4)),
+                                                        items: ['نعم', 'لا'].map((val) => DropdownMenuItem(value: val, child: Text(val, style: const TextStyle(fontSize: 11)))).toList(),
+                                                        onChanged: (val) => updateNotifField('responded', val ?? 'لا'),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                                const SizedBox(height: 4),
+                                                Row(
+                                                  children: [
+                                                    const Expanded(flex: 3, child: Text('• هل حضر للمؤسسة؟', style: TextStyle(fontSize: 11, color: Colors.white70))),
+                                                    Expanded(
+                                                      flex: 2,
+                                                      child: DropdownButtonFormField<String>(
+                                                        key: ValueKey('att_$activeId'),
+                                                        initialValue: activeItem['attended'] == 'نعم' ? 'نعم' : 'لا',
+                                                        dropdownColor: const Color(0xFF374151),
+                                                        decoration: const InputDecoration(isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 4)),
+                                                        items: ['نعم', 'لا'].map((val) => DropdownMenuItem(value: val, child: Text(val, style: const TextStyle(fontSize: 11)))).toList(),
+                                                        onChanged: (val) => updateNotifField('attended', val ?? 'لا'),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                                const SizedBox(height: 4),
+                                                Row(
+                                                  children: [
+                                                    const Expanded(flex: 3, child: Text('• هل تم حل المشكل؟', style: TextStyle(fontSize: 11, color: Colors.white70))),
+                                                    Expanded(
+                                                      flex: 2,
+                                                      child: DropdownButtonFormField<String>(
+                                                        key: ValueKey('res_$activeId'),
+                                                        initialValue: activeItem['resolved'] == 'نعم' ? 'نعم' : 'لا',
+                                                        dropdownColor: const Color(0xFF374151),
+                                                        decoration: const InputDecoration(isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 4)),
+                                                        items: ['نعم', 'لا'].map((val) => DropdownMenuItem(value: val, child: Text(val, style: const TextStyle(fontSize: 11)))).toList(),
+                                                        onChanged: (val) => updateNotifField('resolved', val ?? 'لا'),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ],
+                                            );
+                                          },
                                         ),
                                       ],
                                     ),
@@ -8468,11 +10109,11 @@ $passEleve
                     const SizedBox(width: 4),
                     Expanded(
                       child: ElevatedButton.icon(
-                        onPressed: () => _showUserGuide(context),
-                        icon: const Icon(Icons.menu_book, size: 14, color: Colors.white),
-                        label: const Text('الدليل', style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
+                        onPressed: () => openAppDocumentsFolder(context),
+                        icon: const Icon(Icons.folder_open, size: 14, color: Colors.white),
+                        label: const Text('مجلد الوثائق', style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
                         style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF2563EB),
+                          backgroundColor: const Color(0xFF0D9488),
                           padding: const EdgeInsets.symmetric(vertical: 8),
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                         ),
@@ -8493,25 +10134,187 @@ class ConductBehaviorManager {
   static Map<String, Map<String, dynamic>> records = {};
   static String lastUpdatedLabel = 'الدورة 1 - لم يتم التحيين بعد';
 
+  static String formatNowTimestamp() =>
+      DateFormat('yyyy-MM-dd HH:mm:ss').format(DateTime.now());
+
   static Map<String, dynamic> getRecord(String code) {
-    return Map<String, dynamic>.from(records[code] ??
-        {
-          'unjustified_hours': 0.0,
-          'justified_hours': 0.0,
-          'consecutive_days': 0, // عدد أيام الغياب المتصل بدون مبرر
-          'tardiness_count': 0,
-          'tardiness_dates': '',
-          'reports_individual': 0,
-          'reports_collective': 0,
-          'reports_org': 0,
-          'reports_severe': 0,
-          'reports_unverified': 0,
-          'commitment_count': 0,
-          'commitment_status': 'لا يوجد',
-          'commitment_reason': '',
-          'absence_notifs': 0,
-          'updated_at': '',
-        });
+    final existing = records[code];
+    if (existing == null) {
+      return {
+        'unjustified_hours': 0.0,
+        'justified_hours': 0.0,
+        'consecutive_days': 0,
+        'tardiness_count': 0,
+        'tardiness_dates': '',
+        'reports_individual': 0,
+        'reports_collective': 0,
+        'reports_org': 0,
+        'reports_severe': 0,
+        'reports_unverified': 0,
+        'commitment_count': 0,
+        'commitment_status': 'لا يوجد',
+        'commitment_reason': '',
+        'absence_notifs': 0,
+        'updated_at': '',
+        'session_label': '',
+        'manual_base_unj': 0.0,
+        'manual_base_jus': 0.0,
+        'monthly_breakdown': <String, dynamic>{},
+        'history_log': <dynamic>[],
+      };
+    }
+    final copy = Map<String, dynamic>.from(existing);
+    copy['monthly_breakdown'] = copy['monthly_breakdown'] is Map
+        ? Map<String, dynamic>.from(copy['monthly_breakdown'] as Map)
+        : <String, dynamic>{};
+    copy['history_log'] = copy['history_log'] is List
+        ? List<dynamic>.from(copy['history_log'] as List)
+        : <dynamic>[];
+    copy['updated_at'] = (copy['updated_at'] ?? '').toString();
+    copy['session_label'] = (copy['session_label'] ?? '').toString();
+    copy['manual_base_unj'] = (copy['manual_base_unj'] as num?)?.toDouble() ?? 0.0;
+    copy['manual_base_jus'] = (copy['manual_base_jus'] as num?)?.toDouble() ?? 0.0;
+    return copy;
+  }
+
+  static void appendHistoryEntry(
+      Map<String, dynamic> rec, {
+        required String source,
+        required double oldUnj,
+        required double newUnj,
+        required double oldJus,
+        required double newJus,
+        String note = '',
+        String? timestamp,
+      }) {
+    final ts = timestamp ?? formatNowTimestamp();
+    final log = rec['history_log'] is List
+        ? List<dynamic>.from(rec['history_log'] as List)
+        : <dynamic>[];
+    log.insert(0, {
+      'timestamp': ts,
+      'source': source,
+      'old_unj': oldUnj,
+      'new_unj': newUnj,
+      'delta_unj': double.parse((newUnj - oldUnj).toStringAsFixed(2)),
+      'old_jus': oldJus,
+      'new_jus': newJus,
+      'delta_jus': double.parse((newJus - oldJus).toStringAsFixed(2)),
+      if (note.isNotEmpty) 'note': note,
+    });
+    rec['history_log'] = log.take(15).toList();
+    rec['updated_at'] = ts;
+  }
+
+  /// دمج تراكمي آمن للغياب الشهري: يعيد حساب الإجمالي من مجموع الأشهر المميزة دون تكرار
+  static Future<int> applyMonthlyAbsenceBreakdown({
+    required String schoolCode,
+    required List<dynamic> monthlyRows,
+    required bool preserveManualBase,
+    String? removedMonth,
+    String? sourceLabel,
+  }) async {
+    final nowStamp = formatNowTimestamp();
+    final Map<String, Map<String, Map<String, dynamic>>> perStudentMonths = {};
+
+    for (final raw in monthlyRows) {
+      if (raw is! Map) continue;
+      final code = (raw['code'] ?? '').toString().trim().toUpperCase();
+      final month = (raw['month'] ?? '').toString().trim();
+      if (code.isEmpty || month.isEmpty) continue;
+      if (removedMonth != null && month == removedMonth) continue;
+
+      final unj = (raw['unjustified_hours'] as num?)?.toDouble() ?? 0.0;
+      final jus = (raw['justified_hours'] as num?)?.toDouble() ?? 0.0;
+      final days = (raw['absent_days'] as num?)?.toDouble() ?? 0.0;
+      final tot = (raw['total_hours'] as num?)?.toDouble() ?? (unj + jus);
+
+      perStudentMonths.putIfAbsent(code, () => {});
+      perStudentMonths[code]![month] = {
+        'unj': unj,
+        'jus': jus,
+        'days': days,
+        'tot': tot,
+      };
+    }
+
+    final Set<String> affectedCodes = {...perStudentMonths.keys};
+    if (removedMonth != null) {
+      records.forEach((k, v) {
+        final mb = v['monthly_breakdown'];
+        if (mb is Map && mb.containsKey(removedMonth)) {
+          affectedCodes.add(k);
+        }
+      });
+    }
+
+    int updatedCount = 0;
+    for (final code in affectedCodes) {
+      final rec = getRecord(code);
+      final double oldUnj = (rec['unjustified_hours'] as num?)?.toDouble() ?? 0.0;
+      final double oldJus = (rec['justified_hours'] as num?)?.toDouble() ?? 0.0;
+      final Map<String, dynamic> oldBreakdown = Map<String, dynamic>.from(
+          rec['monthly_breakdown'] as Map? ?? {});
+
+      if (preserveManualBase &&
+          oldBreakdown.isEmpty &&
+          (oldUnj > 0 || oldJus > 0) &&
+          removedMonth == null) {
+        rec['manual_base_unj'] = oldUnj;
+        rec['manual_base_jus'] = oldJus;
+      }
+
+      final double baseUnj =
+      preserveManualBase ? ((rec['manual_base_unj'] as num?)?.toDouble() ?? 0.0) : 0.0;
+      final double baseJus =
+      preserveManualBase ? ((rec['manual_base_jus'] as num?)?.toDouble() ?? 0.0) : 0.0;
+
+      final Map<String, dynamic> newBreakdown = {};
+      double sumUnj = baseUnj;
+      double sumJus = baseJus;
+
+      final studentMonths = perStudentMonths[code] ?? {};
+      final sortedMonthKeys = studentMonths.keys.toList()..sort();
+      for (final mKey in sortedMonthKeys) {
+        final entry = studentMonths[mKey]!;
+        newBreakdown[mKey] = entry;
+        sumUnj += (entry['unj'] as num?)?.toDouble() ?? 0.0;
+        sumJus += (entry['jus'] as num?)?.toDouble() ?? 0.0;
+      }
+
+      final bool hoursChanged =
+          (sumUnj - oldUnj).abs() > 0.001 || (sumJus - oldJus).abs() > 0.001;
+      final bool breakdownChanged =
+          jsonEncode(newBreakdown) != jsonEncode(oldBreakdown);
+
+      rec['monthly_breakdown'] = newBreakdown;
+      if (hoursChanged || removedMonth != null || breakdownChanged) {
+        rec['unjustified_hours'] = double.parse(sumUnj.toStringAsFixed(2));
+        rec['justified_hours'] = double.parse(sumJus.toStringAsFixed(2));
+        appendHistoryEntry(
+          rec,
+          source: removedMonth != null
+              ? 'حذف الغياب الشهري ($removedMonth)'
+              : (sourceLabel ?? 'دمج تراكمي للغياب الشهري (${sortedMonthKeys.join("، ")})'),
+          oldUnj: oldUnj,
+          newUnj: rec['unjustified_hours'] as double,
+          oldJus: oldJus,
+          newJus: rec['justified_hours'] as double,
+          note: preserveManualBase && (baseUnj > 0 || baseJus > 0)
+              ? 'شامل الرصيد اليدوي السابق: $baseUnj س غير مبررة / $baseJus س مبررة'
+              : '',
+          timestamp: nowStamp,
+        );
+        records[code] = rec;
+        updatedCount++;
+      }
+    }
+
+    if (updatedCount > 0) {
+      lastUpdatedLabel = 'آخر تحيين للغياب: $nowStamp';
+      await saveToStorage(schoolCode);
+    }
+    return updatedCount;
   }
 
 
@@ -8740,12 +10543,12 @@ class ConductBehaviorManager {
           'label': lastUpdatedLabel,
           'items': records,
           'updated_at': FieldValue.serverTimestamp(),
-        }, SetOptions(merge: true));
+        }, SetOptions(merge: true)).timeout(const Duration(seconds: 12));
       } catch (_) {}
     }
   }
 
-  /// تصدير قالب Excel الموحد للمواظبة والسلوك (معبأ مسبقاً بإحصائيات الإشعارات)
+  /// تصدير قالب Excel الموحد للمواظبة والسلوك (معبأ مسبقاً بإحصائيات الإشعارات + توقيت آخر تعديل)
   static Future<void> exportExcelTemplate(BuildContext context, List<dynamic> students) async {
     final excel = Excel.createExcel();
     final sheet = excel['المواظبة_والسلوك'];
@@ -8773,8 +10576,9 @@ class ConductBehaviorManager {
       'حالة الالتزام (مصادق عليه / بصمة بالإدارة / تماطل التلميذ / تعذر الاتصال / رفض الولي)',
       'سبب عدم الإحضار / ملاحظات',
       'نقطة المواظبة والسلوك (/20)',
+      'توقيت آخر تعديل للغياب (Timestamp)',
+      'تفصيل الأشهر المستوردة',
     ];
-
 
     for (int c = 0; c < headers.length; c++) {
       final colLetter = String.fromCharCode(65 + c);
@@ -8795,11 +10599,22 @@ class ConductBehaviorManager {
       final eval = evaluateStudent(code);
       final int rIdx = i + 2;
 
+      final mb = rec['monthly_breakdown'] is Map
+          ? Map<String, dynamic>.from(rec['monthly_breakdown'] as Map)
+          : <String, dynamic>{};
+      final sortedMonths = mb.keys.toList()..sort();
+      final mbSummary = sortedMonths.map((m) {
+        final v = mb[m] is Map ? mb[m] as Map : {};
+        return '$m: ${v['unj'] ?? 0}غ/${v['jus'] ?? 0}م';
+      }).join(' | ');
+
       final rowValues = [
         code,
         (st['name'] ?? '').toString(),
         (st['class'] ?? '').toString(),
-        sessionLabel,
+        (rec['session_label'] ?? '').toString().isNotEmpty
+            ? rec['session_label'].toString()
+            : sessionLabel,
         '${rec['unjustified_hours'] ?? 0}',
         '${rec['justified_hours'] ?? 0}',
         '${rec['consecutive_days'] ?? 0}',
@@ -8813,8 +10628,9 @@ class ConductBehaviorManager {
         (rec['commitment_status'] ?? 'لا يوجد').toString(),
         (rec['commitment_reason'] ?? '').toString(),
         (eval['score'] as double).toStringAsFixed(2),
+        (rec['updated_at'] ?? '').toString(),
+        mbSummary,
       ];
-
 
       for (int c = 0; c < rowValues.length; c++) {
         final colLetter = String.fromCharCode(65 + c);
@@ -8850,7 +10666,7 @@ class ConductBehaviorManager {
     }
   }
 
-  /// استيراد ملف الإكسل بعد ملئه وتحديث النقط والسحابة تلقائياً
+  /// استيراد ملف الإكسل بعد ملئه مع حفظ تاريخ ووقت آخر تعديل لكل تلميذ تم تغييره فعلياً
   static Future<int> importExcelFile(BuildContext context, String schoolCode) async {
     const XTypeGroup excelGroup = XTypeGroup(
       label: 'Excel Files',
@@ -8860,8 +10676,26 @@ class ConductBehaviorManager {
     if (file == null) return 0;
 
     final Uint8List bytes = await file.readAsBytes();
+    if (bytes.length >= 4 &&
+        bytes[0] == 0xD0 &&
+        bytes[1] == 0xCF &&
+        bytes[2] == 0x11 &&
+        bytes[3] == 0xE0) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('⚠️ الملف بصيغة Excel قديمة (.xls). احفظه بصيغة .xlsx من Excel ثم أعد الاستيراد.'),
+            backgroundColor: Colors.orange,
+          ),
+        );
+      }
+      return 0;
+    }
+
     final excel = Excel.decodeBytes(bytes);
     int importedCount = 0;
+    int modifiedCount = 0;
+    final String nowStamp = formatNowTimestamp();
     String detectedDateLabel = 'الدورة 1 - ${DateFormat('yyyy/MM/dd').format(DateTime.now())}';
 
     for (final table in excel.tables.keys) {
@@ -8871,29 +10705,65 @@ class ConductBehaviorManager {
       for (int r = 1; r < sheet.rows.length; r++) {
         final row = sheet.rows[r];
         if (row.length < 5) continue;
-        String cell(int idx) =>
-            (idx < row.length && row[idx]?.value != null) ? row[idx]!.value.toString().trim() : '';
+        String cell(int idx) {
+          if (idx >= row.length || row[idx]?.value == null) return '';
+          final v = row[idx]!.value;
+          if (v is FormulaCellValue) return '';
+          return v.toString().trim();
+        }
 
-        final String code = cell(0);
-        if (code.isEmpty || !RegExp(r'^[A-Za-z]\d{8,10}$').hasMatch(code)) continue;
+        final String code = cell(0).toUpperCase();
+        if (code.isEmpty || !RegExp(r'^[A-Za-z]\d{7,11}$').hasMatch(code)) continue;
 
         if (cell(3).isNotEmpty) detectedDateLabel = cell(3);
 
         final rec = getRecord(code);
-        rec['unjustified_hours'] = double.tryParse(cell(4).replaceAll(',', '.')) ?? 0.0;
-        rec['justified_hours'] = double.tryParse(cell(5).replaceAll(',', '.')) ?? 0.0;
-        rec['consecutive_days'] = int.tryParse(cell(6)) ?? 0;
-        rec['tardiness_count'] = int.tryParse(cell(7)) ?? 0;
-        rec['reports_individual'] = int.tryParse(cell(8)) ?? 0;
-        rec['reports_collective'] = int.tryParse(cell(9)) ?? 0;
-        rec['reports_org'] = int.tryParse(cell(10)) ?? 0;
-        rec['reports_severe'] = int.tryParse(cell(11)) ?? 0;
-        rec['reports_unverified'] = int.tryParse(cell(12)) ?? 0;
-        rec['commitment_count'] = int.tryParse(cell(13)) ?? 0;
+        final double oldUnj = (rec['unjustified_hours'] as num?)?.toDouble() ?? 0.0;
+        final double oldJus = (rec['justified_hours'] as num?)?.toDouble() ?? 0.0;
+        final int oldConsec = (rec['consecutive_days'] as num?)?.toInt() ?? 0;
+        final int oldTardy = (rec['tardiness_count'] as num?)?.toInt() ?? 0;
+
+        final double newUnj = double.tryParse(cell(4).replaceAll(',', '.')) ?? 0.0;
+        final double newJus = double.tryParse(cell(5).replaceAll(',', '.')) ?? 0.0;
+        final int newConsec = int.tryParse(cell(6).replaceAll('.0', '')) ?? 0;
+        final int newTardy = int.tryParse(cell(7).replaceAll('.0', '')) ?? 0;
+
+        rec['unjustified_hours'] = newUnj;
+        rec['justified_hours'] = newJus;
+        rec['consecutive_days'] = newConsec;
+        rec['tardiness_count'] = newTardy;
+        rec['reports_individual'] = int.tryParse(cell(8).replaceAll('.0', '')) ?? 0;
+        rec['reports_collective'] = int.tryParse(cell(9).replaceAll('.0', '')) ?? 0;
+        rec['reports_org'] = int.tryParse(cell(10).replaceAll('.0', '')) ?? 0;
+        rec['reports_severe'] = int.tryParse(cell(11).replaceAll('.0', '')) ?? 0;
+        rec['reports_unverified'] = int.tryParse(cell(12).replaceAll('.0', '')) ?? 0;
+        rec['commitment_count'] = int.tryParse(cell(13).replaceAll('.0', '')) ?? 0;
         rec['commitment_status'] = cell(14).isNotEmpty ? cell(14) : 'لا يوجد';
         rec['commitment_reason'] = cell(15);
+        rec['session_label'] = detectedDateLabel;
 
-        rec['updated_at'] = detectedDateLabel;
+        final bool changed = (newUnj - oldUnj).abs() > 0.001 ||
+            (newJus - oldJus).abs() > 0.001 ||
+            newConsec != oldConsec ||
+            newTardy != oldTardy;
+
+        if (changed) {
+          rec['manual_base_unj'] = newUnj;
+          rec['manual_base_jus'] = newJus;
+          appendHistoryEntry(
+            rec,
+            source: 'استيراد إكسل المواظبة والسلوك ($detectedDateLabel)',
+            oldUnj: oldUnj,
+            newUnj: newUnj,
+            oldJus: oldJus,
+            newJus: newJus,
+            note: cell(15),
+            timestamp: nowStamp,
+          );
+          modifiedCount++;
+        } else if ((rec['updated_at'] ?? '').toString().isEmpty) {
+          rec['updated_at'] = cell(17).isNotEmpty ? cell(17) : nowStamp;
+        }
 
         records[code] = rec;
         importedCount++;
@@ -8901,7 +10771,9 @@ class ConductBehaviorManager {
     }
 
     if (importedCount > 0) {
-      lastUpdatedLabel = detectedDateLabel;
+      lastUpdatedLabel = modifiedCount > 0
+          ? '$detectedDateLabel | آخر تعديل: $nowStamp ($modifiedCount تلميذ)'
+          : lastUpdatedLabel;
       await saveToStorage(schoolCode);
     }
     return importedCount;
@@ -8956,13 +10828,7 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
       setState(() => _isLoading = true);
 
       Uint8List bytes = await file.readAsBytes();
-      String content;
-
-      try {
-        content = utf8.decode(bytes, allowMalformed: true);
-      } catch (e) {
-        content = latin1.decode(bytes);
-      }
+      String content = _decodeCsvBytesSmart(bytes);
 
       if (content.startsWith('\ufeff')) {
         content = content.substring(1);
@@ -9703,22 +11569,55 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
     );
   }
 
+  bool _isLiteraryClass(String clsRaw) {
+    final cls = clsRaw.toUpperCase().replaceAll(' ', '');
+    return cls.contains('SH') ||
+        cls.contains('TCL') ||
+        cls.contains('TCA') ||
+        cls.contains('LSH') ||
+        cls.contains('1BACL') ||
+        cls.contains('2BACL') ||
+        cls.contains('1L') ||
+        cls.contains('2L');
+  }
+
   void _showSubjectModelsByStreamDialog() {
     List<String> extractSubjectsForStream(bool isLiterature) {
       final set = <String>{};
       for (final n in globalNotesRows) {
         if (n is! Map) continue;
-        final cls = (n['class'] ?? '').toString().toUpperCase();
+        final cls = (n['class'] ?? '').toString();
         final subj = (n['subject'] ?? '').toString().trim();
         if (subj.isEmpty) continue;
-        final lit = cls.contains('SH') || cls.contains('TCL') || cls.contains('2BACL') || cls.contains('1L') || cls.contains('2L');
-        if (lit == isLiterature) set.add(subj);
+        if (_isLiteraryClass(cls) == isLiterature) set.add(subj);
       }
       if (set.isEmpty) {
         if (isLiterature) {
-          set.addAll(['اللغة العربية', 'اللغة الفرنسية', 'الاجتماعيات', 'الرياضيات', 'علوم الحياة والأرض', 'التربية الإسلامية', 'الفلسفة', 'التربية البدنية']);
+          set.addAll([
+            'اللغة العربية',
+            'اللغة الفرنسية',
+            'الاجتماعيات',
+            'الرياضيات',
+            'علوم الحياة والأرض',
+            'التربية الإسلامية',
+            'الفلسفة',
+            'المعلوميات',
+            'التربية البدنية',
+          ]);
         } else {
-          set.addAll(['اللغة العربية', 'اللغة الفرنسية', 'اللغة الإنجليزية', 'الاجتماعيات', 'الرياضيات', 'علوم الحياة والأرض', 'الفيزياء والكيمياء', 'التربية الإسلامية', 'المعلوميات', 'الفلسفة', 'التربية البدنية']);
+          set.addAll([
+            'اللغة العربية',
+            'اللغة الفرنسية',
+            'اللغة الإنجليزية',
+            'الاجتماعيات',
+            'الرياضيات',
+            'علوم الحياة والأرض',
+            'الفيزياء والكيمياء',
+            'التربية الإسلامية',
+            'المعلوميات',
+            'الفلسفة',
+            'التربية البدنية',
+          ]);
         }
       }
       final list = set.toList()..sort();
@@ -9736,11 +11635,16 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
           textDirection: TextDirection.rtl,
           child: AlertDialog(
             backgroundColor: const Color(0xFF1F2937),
-            title: const Text('📋 نموذج ورقة التنقيط حسب الشعبة',
-                style: TextStyle(color: Color(0xFFFDE047), fontSize: 15, fontWeight: FontWeight.bold)),
+            title: const Text(
+              '📋 نموذج ورقة التنقيط حسب الشعبة',
+              style: TextStyle(
+                  color: Color(0xFFFDE047),
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold),
+            ),
             content: SizedBox(
-              width: 480,
-              height: 430,
+              width: 490,
+              height: 440,
               child: Column(
                 children: [
                   const TabBar(
@@ -9770,9 +11674,13 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
                   Navigator.pop(ctx);
                   _importSubjectModelFiles();
                 },
-                child: const Text('رفع متعدد (دفعة واحدة)', style: TextStyle(color: Color(0xFF38BDF8))),
+                child: const Text('رفع متعدد (دفعة واحدة)',
+                    style: TextStyle(color: Color(0xFF38BDF8))),
               ),
-              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إغلاق', style: TextStyle(color: Colors.grey))),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('إغلاق', style: TextStyle(color: Colors.grey)),
+              ),
             ],
           ),
         ),
@@ -9780,32 +11688,61 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
     );
   }
 
-  Widget _buildStreamSubjectsList(List<String> subjects, String streamKey, BuildContext ctx) {
+  Widget _buildStreamSubjectsList(
+      List<String> subjects, String streamKey, BuildContext ctx) {
     return ListView.builder(
       itemCount: subjects.length,
       itemBuilder: (c, i) {
         final subj = subjects[i];
-        final uploaded = globalSubjectModels.any((m) =>
-            m is Map &&
-            (m['subject'] ?? '').toString().contains(subj));
+        final matchedModels = globalSubjectModels.where((m) {
+          if (m is! Map) return false;
+          final ms = (m['subject'] ?? '').toString().trim();
+          final mStream = (m['stream'] ?? '').toString().trim();
+          final mCls = (m['class'] ?? '').toString().trim();
+          final bool streamMatches = mStream.isEmpty
+              ? (mCls.isEmpty ||
+              (_isLiteraryClass(mCls) == (streamKey == 'literary')))
+              : mStream == streamKey;
+          return streamMatches &&
+              (_normArKey(ms) == _normArKey(subj) ||
+                  _areSubjectsMatching(ms, subj));
+        }).toList();
+        final uploaded = matchedModels.isNotEmpty;
+        final subtitleText = uploaded
+            ? 'تم رفع (${matchedModels.length}) نموذج — أنشطة: ${matchedModels.first['has_activities'] == true ? "نعم" : "لا"} | فروض: ${matchedModels.first['num_exams'] ?? 4}'
+            : 'اضغط لرفع ملف Excel (.xlsx) الخاص بمسار';
+
         return ListTile(
           dense: true,
-          leading: Icon(uploaded ? Icons.check_circle : Icons.upload_file,
-              color: uploaded ? const Color(0xFF34D399) : const Color(0xFFF59E0B), size: 20),
-          title: Text(subj, style: const TextStyle(color: Colors.white, fontSize: 12.5)),
-          subtitle: Text(uploaded ? 'تم رفع نموذج المادة' : 'اضغط لرفع ملف Excel الخاص بمسار',
-              style: TextStyle(color: uploaded ? const Color(0xFF34D399) : Colors.grey, fontSize: 10.5)),
+          leading: Icon(
+            uploaded ? Icons.check_circle : Icons.upload_file,
+            color: uploaded ? const Color(0xFF34D399) : const Color(0xFFF59E0B),
+            size: 20,
+          ),
+          title: Text(subj,
+              style: const TextStyle(color: Colors.white, fontSize: 12.5)),
+          subtitle: Text(
+            subtitleText,
+            style: TextStyle(
+                color: uploaded ? const Color(0xFF34D399) : Colors.grey,
+                fontSize: 10.5),
+          ),
           trailing: ElevatedButton(
             style: ElevatedButton.styleFrom(
-              backgroundColor: uploaded ? const Color(0xFF059669) : const Color(0xFF2563EB),
+              backgroundColor:
+              uploaded ? const Color(0xFF059669) : const Color(0xFF2563EB),
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
               minimumSize: const Size(0, 28),
             ),
             onPressed: () {
               Navigator.pop(ctx);
-              _importSubjectModelFiles();
+              _importSubjectModelFiles(
+                expectedSubject: subj,
+                expectedStream: streamKey,
+              );
             },
-            child: const Text('رفع Excel', style: TextStyle(color: Colors.white, fontSize: 10.5)),
+            child: const Text('رفع Excel',
+                style: TextStyle(color: Colors.white, fontSize: 10.5)),
           ),
         );
       },
@@ -10024,6 +11961,7 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
       if (monthlyAbsJson != null) globalMonthlyAbsenceRows = jsonDecode(monthlyAbsJson);
     }
 
+    await ConductBehaviorManager.loadFromStorage(_schoolCode);
     if (mounted) {
       setState(() {});
       _checkExistingData();
@@ -10949,211 +12887,578 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
         .toLowerCase();
   }
 
-  Future<void> _importSubjectModelFiles() async {
+  bool _isBinaryXls(Uint8List bytes) {
+    return bytes.length >= 4 &&
+        bytes[0] == 0xD0 &&
+        bytes[1] == 0xCF &&
+        bytes[2] == 0x11 &&
+        bytes[3] == 0xE0;
+  }
+
+  String _normalizeArabicDigits(String input) {
+    const ar = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
+    var out = input.replaceAll('٫', '.').replaceAll('٬', '');
+    for (int i = 0; i < 10; i++) {
+      out = out.replaceAll(ar[i], '$i');
+    }
+    return out;
+  }
+
+  String _extractExcelCellText(dynamic cell) {
+    if (cell == null) return '';
+    final dynamic v = cell.value;
+    if (v == null) return '';
+    if (v is IntCellValue) return v.value.toString();
+    if (v is DoubleCellValue) {
+      final d = v.value;
+      if (d == d.roundToDouble() && d.abs() < 1e15) {
+        return d.toInt().toString();
+      }
+      return d.toString();
+    }
+    if (v is DateCellValue) {
+      return '${v.year.toString().padLeft(4, '0')}-${v.month.toString().padLeft(2, '0')}-${v.day.toString().padLeft(2, '0')}';
+    }
+    if (v is DateTimeCellValue) {
+      return '${v.year.toString().padLeft(4, '0')}-${v.month.toString().padLeft(2, '0')}-${v.day.toString().padLeft(2, '0')}';
+    }
+    if (v is FormulaCellValue) {
+      return '';
+    }
+    final s = v.toString().trim();
+    if (s == 'null' ||
+        s == 'nan' ||
+        s.startsWith('FormulaCellValue(') ||
+        s.startsWith('=')) {
+      return '';
+    }
+    return s;
+  }
+
+  String _decodeCsvBytesSmart(Uint8List bytes) {
+    if (bytes.length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+      final units = <int>[];
+      for (int i = 2; i + 1 < bytes.length; i += 2) {
+        units.add(bytes[i] | (bytes[i + 1] << 8));
+      }
+      return String.fromCharCodes(units);
+    }
+    if (bytes.length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) {
+      final units = <int>[];
+      for (int i = 2; i + 1 < bytes.length; i += 2) {
+        units.add((bytes[i] << 8) | bytes[i + 1]);
+      }
+      return String.fromCharCodes(units);
+    }
+    Uint8List payload = bytes;
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xEF &&
+        bytes[1] == 0xBB &&
+        bytes[2] == 0xBF) {
+      payload = bytes.sublist(3);
+    }
+    try {
+      return utf8.decode(payload, allowMalformed: false);
+    } catch (_) {
+      const Map<int, int> cp1256 = {
+        0xA1: 0x060C, 0xBA: 0x061B, 0xBF: 0x061F,
+        0xC1: 0x0621, 0xC2: 0x0622, 0xC3: 0x0623, 0xC4: 0x0624,
+        0xC5: 0x0625, 0xC6: 0x0626, 0xC7: 0x0627, 0xC8: 0x0628,
+        0xC9: 0x0629, 0xCA: 0x062A, 0xCB: 0x062B, 0xCC: 0x062C,
+        0xCD: 0x062D, 0xCE: 0x062E, 0xCF: 0x062F, 0xD0: 0x0630,
+        0xD1: 0x0631, 0xD2: 0x0632, 0xD3: 0x0633, 0xD4: 0x0634,
+        0xD5: 0x0635, 0xD6: 0x0636, 0xD7: 0x00D7, 0xD8: 0x0637,
+        0xD9: 0x0638, 0xDA: 0x0639, 0xDB: 0x063A, 0xDC: 0x0640,
+        0xDD: 0x0641, 0xDE: 0x0642, 0xDF: 0x0643, 0xE0: 0x00E0,
+        0xE1: 0x0644, 0xE2: 0x00E2, 0xE3: 0x0645, 0xE4: 0x0646,
+        0xE5: 0x0647, 0xE6: 0x0648, 0xE7: 0x00E7, 0xE8: 0x00E8,
+        0xE9: 0x00E9, 0xEA: 0x00EA, 0xEB: 0x00EB, 0xEC: 0x0649,
+        0xED: 0x064A, 0xEE: 0x00EE, 0xEF: 0x00EF, 0xF0: 0x064B,
+        0xF1: 0x064C, 0xF2: 0x064D, 0xF3: 0x064E, 0xF5: 0x064F,
+        0xF6: 0x0650, 0xF7: 0x00F7, 0xF8: 0x0651, 0xFA: 0x0652,
+      };
+      final units = payload.map((b) => cp1256[b] ?? b).toList();
+      return String.fromCharCodes(units);
+    }
+  }
+
+  String _normalizeMassarMonth(
+      String rawText,
+      String fallbackMonth, {
+        String schoolYearHint = '',
+      }) {
+    final cleaned = _normalizeArabicDigits(rawText).trim();
+    final ym = RegExp(r'(20\d{2})[-/.](\d{1,2})').firstMatch(cleaned);
+    if (ym != null) {
+      final m = int.tryParse(ym.group(2)!) ?? 0;
+      if (m >= 1 && m <= 12) {
+        return '${ym.group(1)}-${m.toString().padLeft(2, '0')}';
+      }
+    }
+    final my = RegExp(r'\b(\d{1,2})[-/.](20\d{2})\b').firstMatch(cleaned);
+    if (my != null) {
+      final m = int.tryParse(my.group(1)!) ?? 0;
+      if (m >= 1 && m <= 12) {
+        return '${my.group(2)}-${m.toString().padLeft(2, '0')}';
+      }
+    }
+    const Map<String, int> monthNames = {
+      'يناير': 1, 'janvier': 1,
+      'فبراير': 2, 'fevrier': 2, 'février': 2,
+      'مارس': 3, 'mars': 3,
+      'أبريل': 4, 'ابريل': 4, 'avril': 4,
+      'ماي': 5, 'مايو': 5, 'mai': 5,
+      'يونيو': 6, 'juin': 6,
+      'يوليوز': 7, 'يوليو': 7, 'juillet': 7,
+      'غشت': 8, 'أغسطس': 8, 'اغسطس': 8, 'aout': 8, 'août': 8,
+      'شتنبر': 9, 'سبتمبر': 9, 'septembre': 9,
+      'أكتوبر': 10, 'اكتوبر': 10, 'octobre': 10,
+      'نونبر': 11, 'نوفمبر': 11, 'novembre': 11,
+      'دجنبر': 12, 'ديسمبر': 12, 'decembre': 12, 'décembre': 12,
+    };
+    final low = cleaned.toLowerCase();
+    final yrPair = RegExp(r'(20\d{2})\s*[/\-]\s*(20\d{2})').firstMatch(
+      _normalizeArabicDigits(schoolYearHint),
+    );
+    for (final entry in monthNames.entries) {
+      if (low.contains(entry.key)) {
+        final mNum = entry.value;
+        final yrMatch = RegExp(r'(?<!/)\b(20\d{2})\b(?!/)').firstMatch(low);
+        String yr;
+        if (yrPair != null) {
+          yr = mNum >= 9 ? yrPair.group(1)! : yrPair.group(2)!;
+        } else if (yrMatch != null) {
+          yr = yrMatch.group(1)!;
+        } else {
+          yr = RegExp(r'^(20\d{2})').firstMatch(fallbackMonth)?.group(1) ??
+              DateTime.now().year.toString();
+        }
+        return '$yr-${mNum.toString().padLeft(2, '0')}';
+      }
+    }
+    final fb = RegExp(r'(20\d{2})[-/](\d{1,2})').firstMatch(fallbackMonth);
+    if (fb != null) {
+      final m = int.tryParse(fb.group(2)!) ?? DateTime.now().month;
+      return '${fb.group(1)}-${m.toString().padLeft(2, '0')}';
+    }
+    return fallbackMonth;
+  }
+
+  Future<void> _importSubjectModelFiles({
+    String? expectedSubject,
+    String? expectedStream,
+  }) async {
     if (!_isMasterDevice) return;
     try {
       const XTypeGroup excelGroup = XTypeGroup(
         label: 'Excel Files',
         extensions: <String>['xlsx', 'xls'],
       );
-      final List<XFile> files = await openFiles(acceptedTypeGroups: <XTypeGroup>[excelGroup]);
+      final List<XFile> files =
+      await openFiles(acceptedTypeGroups: <XTypeGroup>[excelGroup]);
       if (files.isEmpty) return;
 
       setState(() => _isLoading = true);
 
       int importedModels = 0;
       int importedScores = 0;
+      final List<String> failedFiles = [];
+
+      const List<String> metaLabels = [
+        'الاستاذ', 'الأستاذ', 'المادة', 'القسم', 'الدورة', 'الأسدوس',
+        'الاسدوس', 'السنة', 'الأكاديمية', 'الاكاديمية', 'أكاديمية',
+        'المديرية', 'م.الإقليمية', 'م.الاقليمية', 'المؤسسة', 'مؤسسة',
+        'النيابة', 'عدد التلاميذ', 'المستوى', 'نقط',
+      ];
+
+      bool looksLikeMetaLabel(String s) {
+        final t = s.trim();
+        if (t.isEmpty || t == ':' || t == '-') return true;
+        if (t.endsWith(':')) return true;
+        return metaLabels.any((lbl) => t == lbl || t.startsWith('$lbl '));
+      }
 
       for (final file in files) {
-        final Uint8List bytes = await file.readAsBytes();
-        final excel = Excel.decodeBytes(bytes);
-        if (excel.tables.isEmpty) continue;
-
-        String sheetName = excel.tables.keys.first;
-        for (final k in excel.tables.keys) {
-          if (k.toLowerCase() == 'notescc') {
-            sheetName = k;
-            break;
-          }
-        }
-        final sheet = excel.tables[sheetName];
-        if (sheet == null || sheet.rows.isEmpty) continue;
-
-        String cellStr(int r, int c) {
-          if (r < 0 || r >= sheet.rows.length) return '';
-          final row = sheet.rows[r];
-          if (c < 0 || c >= row.length) return '';
-          final v = row[c]?.value?.toString().trim() ?? '';
-          return (v == 'null' || v == 'nan') ? '' : v;
-        }
-
-        String findNextNonEmpty(int r, int startC, int maxOffset) {
-          for (int off = 1; off <= maxOffset; off++) {
-            final v = cellStr(r, startC + off);
-            if (v.isNotEmpty && v != ':' && v != '-') return v;
-          }
-          return '';
-        }
-
-        String teacher = '';
-        String subject = '';
-        String sessionClean = 'الأولى';
-        String year = '';
-        String classeCode = '';
-
-        for (int r = 0; r < sheet.rows.length && r < 14; r++) {
-          for (int c = 0; c < sheet.rows[r].length; c++) {
-            final val = cellStr(r, c);
-            if (val.isEmpty) continue;
-            if ((val.contains('الاستاذ') || val.contains('الأستاذ')) && teacher.isEmpty) {
-              teacher = findNextNonEmpty(r, c, 5);
-            } else if (val.contains('المادة') && subject.isEmpty) {
-              subject = findNextNonEmpty(r, c, 5);
-            } else if (val.contains('القسم') && classeCode.isEmpty) {
-              classeCode = findNextNonEmpty(r, c, 4);
-            } else if (val.contains('الدورة')) {
-              final sRaw = findNextNonEmpty(r, c, 3);
-              if (sRaw.isNotEmpty) {
-                sessionClean = sRaw.replaceAll('الدورة', '').trim();
-              }
-            } else if (val.contains('السنة الدراسية') && year.isEmpty) {
-              year = findNextNonEmpty(r, c, 3);
-            }
-          }
-        }
-
-        bool hasActivities = false;
-        for (int r = 0; r < sheet.rows.length && r < 16; r++) {
-          final rowJoin = sheet.rows[r].map((e) => e?.value?.toString() ?? '').join(' ');
-          if (rowJoin.contains('الأنشطة المندمجة') || rowJoin.contains('أنشطة') || rowJoin.contains('المشاركة')) {
-            hasActivities = true;
-            break;
-          }
-        }
-
-        int hRow = 15;
-        for (final cand in [15, 14, 13, 12, 11, 10]) {
-          if (cand < sheet.rows.length &&
-              sheet.rows[cand].any((c) => (c?.value?.toString() ?? '').contains('الفرض'))) {
-            hRow = cand;
-            break;
-          }
-        }
-
-        final List<int> examCols = [];
-        if (hRow < sheet.rows.length) {
-          for (int c = 0; c < sheet.rows[hRow].length; c++) {
-            final txtH = cellStr(hRow, c);
-            final txtSub = cellStr(hRow + 1, c);
-            if (txtH.contains('الفرض') &&
-                (txtSub.contains('النقطة') || txtSub.isEmpty || txtSub == '-')) {
-              examCols.add(c);
-            }
-          }
-        }
-
-        final int numExams = examCols.isNotEmpty ? examCols.length : 4;
-        if (subject.isNotEmpty || classeCode.isNotEmpty) {
-          final modelEntry = {
-            'subject': subject,
-            'subject_norm': _normArKey(subject),
-            'class': classeCode,
-            'level_prefix': _extractLevelPrefixForModel(classeCode),
-            'semester': sessionClean,
-            'year': year,
-            'has_activities': hasActivities,
-            'num_exams': numExams,
-            'teacher': teacher,
-            'imported_at': DateFormat('yyyy-MM-dd').format(DateTime.now()),
-          };
-
-          globalSubjectModels.removeWhere((m) =>
-          _normArKey((m['subject'] ?? '').toString()) == _normArKey(subject) &&
-              (m['class'] ?? '').toString().trim().toUpperCase() == classeCode.trim().toUpperCase() &&
-              (m['semester'] ?? '').toString().trim() == sessionClean.trim());
-          globalSubjectModels.add(modelEntry);
-          importedModels++;
-        }
-
-        // استخراج نقط الفروض الفردية إن وجدت داخل الملف ودمجها مع globalNotesRows
-        int startStudentRow = hRow + 2;
-        for (int r = 14; r < sheet.rows.length; r++) {
-          final valId = cellStr(r, 1);
-          final valName = cellStr(r, 3);
-          if (valId.isNotEmpty && valName.isNotEmpty && !valName.contains('إسم التلميذ') && !valName.contains('اسم التلميذ')) {
-            startStudentRow = r;
-            break;
-          }
-        }
-
-        for (int r = startStudentRow; r < sheet.rows.length; r++) {
-          final valName = cellStr(r, 3).isNotEmpty ? cellStr(r, 3) : cellStr(r, 2);
-          if (valName.isEmpty ||
-              ['إسم التلميذ', 'اسم التلميذ', 'ID', 'أكاديمية', 'وزارة'].any((k) => valName.contains(k))) {
+        try {
+          final Uint8List bytes = await file.readAsBytes();
+          if (bytes.isEmpty) {
+            failedFiles.add('${file.name} (ملف فارغ)');
             continue;
           }
-          String code = '';
-          for (int c = 0; c <= 3; c++) {
-            final cand = cellStr(r, c);
-            if (RegExp(r'^[A-Za-z]\d{8,10}$').hasMatch(cand)) {
-              code = cand;
+          if (_isBinaryXls(bytes)) {
+            failedFiles.add(
+                '${file.name} (صيغة Excel 97-2003 القديمة .xls — أعد حفظه بصيغة .xlsx من Excel)');
+            continue;
+          }
+
+          Excel excel;
+          try {
+            excel = Excel.decodeBytes(bytes);
+          } catch (decodeErr) {
+            failedFiles.add('${file.name} (تعذر فك تشفير ملف xlsx: $decodeErr)');
+            continue;
+          }
+          if (excel.tables.isEmpty) {
+            failedFiles.add('${file.name} (لا يحتوي على أي أوراق عمل)');
+            continue;
+          }
+
+          String sheetName = '';
+          for (final k in excel.tables.keys) {
+            final kl = k.toLowerCase();
+            if (kl == 'notescc' || kl.contains('notes') || kl.contains('نقط')) {
+              final cand = excel.tables[k];
+              if (cand != null && cand.rows.length >= 3) {
+                sheetName = k;
+                break;
+              }
+            }
+          }
+          if (sheetName.isEmpty) {
+            for (final k in excel.tables.keys) {
+              final cand = excel.tables[k];
+              if (cand != null && cand.rows.length >= 3) {
+                sheetName = k;
+                break;
+              }
+            }
+          }
+          if (sheetName.isEmpty) {
+            failedFiles.add('${file.name} (الأوراق فارغة أو أقل من 3 أسطر)');
+            continue;
+          }
+
+          final sheet = excel.tables[sheetName]!;
+
+          String cellStr(int r, int c) {
+            if (r < 0 || r >= sheet.rows.length) return '';
+            final row = sheet.rows[r];
+            if (c < 0 || c >= row.length) return '';
+            return _extractExcelCellText(row[c]);
+          }
+
+          String extractMetaVal(int r, int c, List<String> keywords) {
+            final raw = cellStr(r, c);
+            if (raw.contains(':')) {
+              final afterColon = raw.split(':').sublist(1).join(':').trim();
+              if (afterColon.isNotEmpty &&
+                  afterColon != '-' &&
+                  !looksLikeMetaLabel(afterColon)) {
+                return afterColon;
+              }
+            }
+            for (final kw in keywords) {
+              if (raw.startsWith(kw) && raw.length > kw.length + 1) {
+                final rest = raw
+                    .substring(kw.length)
+                    .replaceFirst(RegExp(r'^[\s:=\-]+'), '')
+                    .trim();
+                if (rest.isNotEmpty && !looksLikeMetaLabel(rest)) {
+                  return rest;
+                }
+              }
+            }
+            for (int off = 1; off <= 10; off++) {
+              final v = cellStr(r, c + off);
+              if (v.isNotEmpty && !looksLikeMetaLabel(v)) {
+                return v;
+              }
+            }
+            return '';
+          }
+
+          String teacher = '';
+          String subject = '';
+          String sessionClean = 'الأولى';
+          String year = '';
+          String classeCode = '';
+
+          final int maxMetaRow =
+          sheet.rows.length < 18 ? sheet.rows.length : 18;
+          for (int r = 0; r < maxMetaRow; r++) {
+            for (int c = 0; c < sheet.rows[r].length; c++) {
+              final val = cellStr(r, c);
+              if (val.isEmpty) continue;
+              if ((val.contains('الاستاذ') || val.contains('الأستاذ')) &&
+                  teacher.isEmpty) {
+                teacher = extractMetaVal(r, c, ['الأستاذ(ة)', 'الاستاذ(ة)', 'الأستاذ', 'الاستاذ']);
+              } else if (val.contains('المادة') &&
+                  !val.contains('معامل') &&
+                  subject.isEmpty) {
+                subject = extractMetaVal(r, c, ['المادة الدراسية', 'المادة']);
+              } else if (val.contains('القسم') &&
+                  !val.contains('رئيس') &&
+                  !val.contains('مجلس') &&
+                  classeCode.isEmpty) {
+                classeCode = extractMetaVal(r, c, ['القسم']);
+              } else if (val.contains('الدورة') || val.contains('الأسدوس') || val.contains('الاسدوس')) {
+                final sRaw = extractMetaVal(r, c, ['الدورة', 'الأسدوس', 'الاسدوس']);
+                if (sRaw.isNotEmpty) {
+                  sessionClean = sRaw.replaceAll('الدورة', '').replaceAll('الأسدوس', '').trim();
+                  if (sessionClean.contains('2') || sessionClean.contains('ثاني')) {
+                    sessionClean = 'الثانية';
+                  } else if (sessionClean.contains('1') || sessionClean.contains('أول') || sessionClean.contains('اول')) {
+                    sessionClean = 'الأولى';
+                  }
+                }
+              } else if (val.contains('السنة الدراسية') && year.isEmpty) {
+                year = extractMetaVal(r, c, ['السنة الدراسية']);
+              }
+            }
+          }
+
+          if (subject.isEmpty && expectedSubject != null && expectedSubject.isNotEmpty) {
+            subject = expectedSubject;
+          }
+
+          int hRow = -1;
+          final int maxHeaderScan =
+          sheet.rows.length < 25 ? sheet.rows.length : 25;
+          for (int r = 0; r < maxHeaderScan; r++) {
+            final rowTexts = [
+              for (int c = 0; c < sheet.rows[r].length; c++) cellStr(r, c)
+            ];
+            final hasExamKw = rowTexts.any((t) =>
+            t.contains('الفرض') ||
+                t.contains('فرض 1') ||
+                t.contains('فرض1') ||
+                RegExp(r'^ف\s*[1-6]$').hasMatch(_normalizeArabicDigits(t)));
+            if (hasExamKw) {
+              hRow = r;
               break;
             }
           }
-          if (code.isEmpty && globalStudentsData.isNotEmpty) {
-            final normNm = _normArKey(valName);
-            final st = globalStudentsData.firstWhere(
-                  (s) => _normArKey((s['name'] ?? s['full_name'] ?? '').toString()) == normNm,
-              orElse: () => {},
-            );
-            if (st.isNotEmpty) code = (st['code'] ?? '').toString().trim();
+          if (hRow == -1) {
+            for (int r = 0; r < maxHeaderScan; r++) {
+              final joined = [
+                for (int c = 0; c < sheet.rows[r].length; c++) cellStr(r, c)
+              ].join(' ');
+              if (joined.contains('إسم التلميذ') ||
+                  joined.contains('اسم التلميذ') ||
+                  joined.contains('رقم التلميذ')) {
+                hRow = r;
+                break;
+              }
+            }
+          }
+          if (hRow == -1) {
+            failedFiles.add(
+                '${file.name} (لم يُعثر على سطر عناوين الفروض أو التلاميذ داخل الورقة "$sheetName")');
+            continue;
           }
 
-          final List<String> scores = [];
-          final List<double> validNums = [];
-          for (final colIdx in examCols) {
-            final rawSc = cellStr(r, colIdx).replaceAll(',', '.');
-            final numVal = double.tryParse(rawSc);
-            if (numVal != null && numVal >= 0 && numVal <= 20) {
-              validNums.add(numVal);
-              String fmt = numVal.toStringAsFixed(2).replaceAll('.', ',');
-              while (fmt.contains(',') && (fmt.endsWith('0') || fmt.endsWith(','))) {
-                fmt = fmt.substring(0, fmt.length - 1);
-              }
-              scores.add(fmt);
-            } else {
-              scores.add('');
+          bool hasActivities = false;
+          final int actLimit =
+          (hRow + 2 < sheet.rows.length) ? hRow + 2 : sheet.rows.length;
+          for (int r = 0; r < actLimit; r++) {
+            final rowJoin = [
+              for (int c = 0; c < sheet.rows[r].length; c++) cellStr(r, c)
+            ].join(' ');
+            if (rowJoin.contains('الأنشطة المندمجة') ||
+                rowJoin.contains('الانشطة المندمجة') ||
+                rowJoin.contains('أنشطة') ||
+                rowJoin.contains('انشطة') ||
+                rowJoin.contains('المشاركة')) {
+              hasActivities = true;
+              break;
             }
           }
 
-          if (validNums.isNotEmpty && subject.isNotEmpty) {
-            final avg = validNums.reduce((a, b) => a + b) / validNums.length;
-            final avgStr = avg.toStringAsFixed(2).replaceAll('.', ',');
-
-            globalNotesRows.removeWhere((old) =>
-            ((code.isNotEmpty && (old['code'] ?? '').toString() == code) ||
-                _normArKey((old['name'] ?? '').toString()) == _normArKey(valName)) &&
-                _normArKey((old['subject'] ?? '').toString()) == _normArKey(subject) &&
-                ((old['semester'] ?? '').toString().isEmpty || (old['semester'] ?? '').toString() == sessionClean));
-            globalNotesRows.add({
-              'code': code,
-              'name': valName,
-              'class': classeCode,
-              'subject': subject,
-              'semester': sessionClean,
-              'exam_scores': scores,
-              'note': avgStr,
-              'imported_at': DateFormat('yyyy-MM-dd').format(DateTime.now()),
-            });
-            importedScores++;
+          final List<int> examCols = [];
+          final int maxCols = sheet.rows[hRow].length;
+          for (int c = 0; c < maxCols; c++) {
+            final txtH = _normalizeArabicDigits(cellStr(hRow, c));
+            final txtSub = _normalizeArabicDigits(cellStr(hRow + 1, c));
+            final isExamHeader = txtH.contains('الفرض') ||
+                txtH.contains('فرض') ||
+                RegExp(r'^ف\s*[1-6]$').hasMatch(txtH);
+            final isExcluded = txtH.contains('معدل') ||
+                txtH.contains('ملاحظ') ||
+                txtH.contains('غياب') ||
+                txtH.contains('أنشطة') ||
+                txtH.contains('انشطة') ||
+                txtH.contains('مشاركة') ||
+                txtH.contains('سلوك') ||
+                txtH.contains('تاريخ') ||
+                txtSub.contains('تاريخ') ||
+                txtSub.contains('ملاحظ') ||
+                txtSub.contains('معامل') ||
+                txtSub.contains('غياب');
+            if (isExamHeader &&
+                !isExcluded &&
+                (txtSub.contains('النقطة') ||
+                    txtSub.contains('نقطة') ||
+                    txtSub.contains('20') ||
+                    txtSub.isEmpty ||
+                    txtSub == '-')) {
+              examCols.add(c);
+            }
           }
+
+          if (examCols.isEmpty && hRow + 1 < sheet.rows.length) {
+            for (int c = 0; c < sheet.rows[hRow + 1].length; c++) {
+              final txtSub = cellStr(hRow + 1, c);
+              if (txtSub == 'النقطة' || txtSub == 'نقطة' || txtSub.contains('النقطة')) {
+                examCols.add(c);
+              }
+            }
+          }
+
+          final int numExams = examCols.isNotEmpty ? examCols.length : 4;
+          final String resolvedStream = expectedStream ??
+              (classeCode.isNotEmpty
+                  ? (_isLiteraryClass(classeCode) ? 'literary' : 'scientific')
+                  : '');
+
+          if (subject.isNotEmpty || classeCode.isNotEmpty) {
+            final modelEntry = {
+              'subject': subject,
+              'subject_norm': _normArKey(subject),
+              'class': classeCode,
+              'level_prefix': _extractLevelPrefixForModel(classeCode),
+              'stream': resolvedStream,
+              'semester': sessionClean,
+              'year': year,
+              'has_activities': hasActivities,
+              'num_exams': numExams,
+              'teacher': teacher,
+              'imported_at': ConductBehaviorManager.formatNowTimestamp(),
+            };
+
+            globalSubjectModels.removeWhere((m) {
+              if (m is! Map) return false;
+              final sameSubj = _normArKey((m['subject'] ?? '').toString()) ==
+                  _normArKey(subject);
+              final sameCls = (m['class'] ?? '').toString().trim().toUpperCase() ==
+                  classeCode.trim().toUpperCase();
+              final sameSem = (m['semester'] ?? '').toString().trim() ==
+                  sessionClean.trim();
+              final sameStream = (m['stream'] ?? '').toString() == resolvedStream;
+              return sameSubj && sameCls && sameSem && sameStream;
+            });
+            globalSubjectModels.add(modelEntry);
+            importedModels++;
+          }
+
+          for (int r = hRow + 1; r < sheet.rows.length; r++) {
+            final row = sheet.rows[r];
+            if (row.isEmpty) continue;
+
+            String code = '';
+            int codeCol = -1;
+            for (int c = 0; c < row.length && c <= 8; c++) {
+              final cand = _normalizeArabicDigits(cellStr(r, c)).toUpperCase();
+              if (RegExp(r'^[A-Z]\d{7,11}$').hasMatch(cand)) {
+                code = cand;
+                codeCol = c;
+                break;
+              }
+            }
+
+            String valName = '';
+            if (codeCol != -1) {
+              for (int c = codeCol + 1; c < row.length && c <= codeCol + 3; c++) {
+                final cand = cellStr(r, c);
+                if (cand.isNotEmpty &&
+                    RegExp(r'[\u0600-\u06FFa-zA-Z]{2,}').hasMatch(cand) &&
+                    !cand.contains('الفرض') &&
+                    !cand.contains('المجموع')) {
+                  valName = valName.isEmpty ? cand : '$valName $cand';
+                  if (valName.split(' ').length >= 2) break;
+                }
+              }
+            } else {
+              final c3 = cellStr(r, 3);
+              final c2 = cellStr(r, 2);
+              valName = c3.isNotEmpty ? c3 : c2;
+            }
+
+            valName = valName.trim();
+            if (valName.isEmpty ||
+                [
+                  'إسم التلميذ', 'اسم التلميذ', 'النسب', 'ID',
+                  'أكاديمية', 'اكاديمية', 'وزارة', 'المجموع',
+                  'معدل القسم', 'توقيع', 'إمضاء',
+                ].any((k) => valName.contains(k))) {
+              continue;
+            }
+
+            if (code.isEmpty && globalStudentsData.isNotEmpty) {
+              final normNm = _normArKey(valName);
+              final st = globalStudentsData.firstWhere(
+                    (s) =>
+                _normArKey((s['name'] ?? s['full_name'] ?? '').toString()) ==
+                    normNm,
+                orElse: () => {},
+              );
+              if (st.isNotEmpty) code = (st['code'] ?? '').toString().trim();
+            }
+
+            if (code.isEmpty && examCols.isEmpty) continue;
+
+            final List<String> scores = [];
+            final List<double> validNums = [];
+            for (final colIdx in examCols) {
+              final rawSc = _normalizeArabicDigits(cellStr(r, colIdx))
+                  .replaceAll(',', '.')
+                  .trim();
+              final numVal = double.tryParse(rawSc);
+              if (numVal != null && numVal >= 0 && numVal <= 20) {
+                validNums.add(numVal);
+                String fmt = numVal.toStringAsFixed(2).replaceAll('.', ',');
+                while (fmt.contains(',') &&
+                    (fmt.endsWith('0') || fmt.endsWith(','))) {
+                  fmt = fmt.substring(0, fmt.length - 1);
+                }
+                scores.add(fmt);
+              } else {
+                scores.add('');
+              }
+            }
+
+            if (validNums.isNotEmpty && subject.isNotEmpty) {
+              final avg = validNums.reduce((a, b) => a + b) / validNums.length;
+              final avgStr = avg.toStringAsFixed(2).replaceAll('.', ',');
+
+              globalNotesRows.removeWhere((old) =>
+              ((code.isNotEmpty && (old['code'] ?? '').toString() == code) ||
+                  _normArKey((old['name'] ?? '').toString()) ==
+                      _normArKey(valName)) &&
+                  _normArKey((old['subject'] ?? '').toString()) ==
+                      _normArKey(subject) &&
+                  ((old['semester'] ?? '').toString().isEmpty ||
+                      (old['semester'] ?? '').toString() == sessionClean));
+              int lastFilledExam = 1;
+              for (int exIdx = 0; exIdx < scores.length; exIdx++) {
+                if (scores[exIdx].trim().isNotEmpty) {
+                  lastFilledExam = exIdx + 1;
+                }
+              }
+              globalNotesRows.add({
+                'code': code,
+                'name': valName,
+                'class': classeCode,
+                'subject': subject,
+                'semester': sessionClean,
+                'exam_number': lastFilledExam,
+                'exam_scores': scores,
+                'note': avgStr,
+                'imported_at': DateFormat('yyyy-MM-dd HH:mm').format(DateTime.now()),
+              });
+              importedScores++;
+            }
+          }
+        } catch (fileErr) {
+          failedFiles.add('${file.name} ($fileErr)');
         }
       }
 
       final prefs = await SharedPreferences.getInstance();
       final String storageKey = '${_schoolCode}_$_adminPhone';
-      await prefs.setString('saved_subject_models_$storageKey', jsonEncode(globalSubjectModels));
-      await prefs.setString('saved_notes_data_$storageKey', jsonEncode(globalNotesRows));
+      await prefs.setString(
+          'saved_subject_models_$storageKey', jsonEncode(globalSubjectModels));
+      await prefs.setString(
+          'saved_notes_data_$storageKey', jsonEncode(globalNotesRows));
 
       try {
         await FirebaseFirestore.instance
@@ -11164,7 +13469,7 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
             .set(<String, dynamic>{
           'rows': globalSubjectModels,
           'updated_at': FieldValue.serverTimestamp(),
-        }, SetOptions(merge: true));
+        }, SetOptions(merge: true)).timeout(const Duration(seconds: 12));
         await ScalableSchoolCloudService.uploadBaseDataInChunks(
           schoolCode: _schoolCode,
           schoolName: _schoolName,
@@ -11174,35 +13479,77 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
           teachers: globalProfsRows,
           timetable: globalTimetableRows,
           notes: globalNotesRows,
-        );
+        ).timeout(const Duration(seconds: 12));
       } catch (_) {}
 
-
-      setState(() {
-        _isLoading = false;
-        if (importedModels > 0) {
-          _subjectModelsStatus = '✅ نماذج أوراق التنقيط (${globalSubjectModels.length})';
-        }
-        if (importedScores > 0) {
-          _notesStatus = '✅ تم استيراد النقط (الإجمالي: ${globalNotesRows.length})';
-        }
-      });
-
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('✅ تم استيراد $importedModels نموذج مادة ($importedScores سجل نقط)'),
-            backgroundColor: Colors.green,
+        setState(() {
+          if (importedModels > 0 || globalSubjectModels.isNotEmpty) {
+            _subjectModelsStatus =
+            '✅ نماذج أوراق التنقيط (${globalSubjectModels.length})';
+          }
+          if (importedScores > 0) {
+            _notesStatus =
+            '✅ تم استيراد النقط (الإجمالي: ${globalNotesRows.length})';
+          }
+        });
+
+        final summary = StringBuffer();
+        summary.writeln(
+            '✅ تم استيراد $importedModels نموذج مادة ($importedScores سجل نقط).');
+        if (failedFiles.isNotEmpty) {
+          summary.writeln('\n⚠️ ملفات تعذرت قراءتها (${failedFiles.length}):');
+          for (final ff in failedFiles) {
+            summary.writeln('• $ff');
+          }
+        }
+        showDialog(
+          context: context,
+          builder: (ctx) => Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              backgroundColor: const Color(0xFF1F2937),
+              title: Text(
+                failedFiles.isEmpty
+                    ? '✅ نجاح استيراد نموذج التنقيط'
+                    : '⚠️ نتيجة الاستيراد (مع تنبيهات)',
+                style: TextStyle(
+                  color: failedFiles.isEmpty
+                      ? const Color(0xFF34D399)
+                      : const Color(0xFFFDE047),
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              content: SingleChildScrollView(
+                child: Text(summary.toString(),
+                    style: const TextStyle(
+                        color: Colors.white, fontSize: 12.5, height: 1.45)),
+              ),
+              actions: [
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF15803D)),
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('موافق',
+                      style: TextStyle(color: Colors.white)),
+                ),
+              ],
+            ),
           ),
         );
       }
     } catch (e) {
-      setState(() => _isLoading = false);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('❌ خطأ في قراءة نموذج ورقة التنقيط: $e'), backgroundColor: Colors.red),
+          SnackBar(
+            content: Text('❌ خطأ في قراءة نموذج ورقة التنقيط: $e'),
+            backgroundColor: Colors.red,
+          ),
         );
       }
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
@@ -11564,252 +13911,654 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
     }
   }
   void _showMonthlyAbsenceImportDialog() {
-    final monthCtrl = TextEditingController(text: DateFormat('yyyy-MM').format(DateTime.now()));
+    final monthCtrl =
+    TextEditingController(text: DateFormat('yyyy-MM').format(DateTime.now()));
+    bool preserveManualBase = false;
+
     showDialog(
       context: context,
-      builder: (ctx) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: AlertDialog(
-          backgroundColor: const Color(0xFF1F2937),
-          title: const Row(
-            children: [
-              Icon(Icons.calendar_view_month, color: Color(0xFF38BDF8), size: 22),
-              SizedBox(width: 8),
-              Expanded(child: Text('📊 استيراد الغياب الشهري حسب القسم (مسار)', style: TextStyle(color: Color(0xFFFDE047), fontSize: 14.5, fontWeight: FontWeight.bold))),
-            ],
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('يدعم ملفات Excel (.xlsx) و CSV المستخرجة من مسار (ملف متعدد الأوراق أو عدة ملفات للأقسام دفعة واحدة) لبوابة الإحصاءات.', style: TextStyle(color: Colors.white70, fontSize: 11.5)),
-              const SizedBox(height: 10),
-              TextField(
-                controller: monthCtrl,
-                style: const TextStyle(color: Colors.white, fontSize: 13),
-                decoration: InputDecoration(labelText: 'الشهر المرجعي (YYYY-MM)', filled: true, fillColor: const Color(0xFF111827), border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)), isDense: true),
+      builder: (ctx) => StatefulBuilder(
+        builder: (dialogCtx, setDialogState) {
+          final Map<String, int> monthCounts = {};
+          for (final r in globalMonthlyAbsenceRows) {
+            if (r is! Map) continue;
+            final m = (r['month'] ?? '').toString().trim();
+            if (m.isNotEmpty) {
+              monthCounts[m] = (monthCounts[m] ?? 0) + 1;
+            }
+          }
+          final sortedMonths = monthCounts.keys.toList()..sort();
+
+          return Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              backgroundColor: const Color(0xFF1F2937),
+              title: const Row(
+                children: [
+                  Icon(Icons.calendar_view_month,
+                      color: Color(0xFF38BDF8), size: 22),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '📊 استيراد الغياب الشهري التراكمي (مسار)',
+                      style: TextStyle(
+                          color: Color(0xFFFDE047),
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ],
               ),
-              if (globalMonthlyAbsenceRows.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text('✅ المخزن حالياً: ${globalMonthlyAbsenceRows.length} سجل', style: const TextStyle(color: Color(0xFF34D399), fontSize: 11.5, fontWeight: FontWeight.bold)),
+              content: SizedBox(
+                width: 480,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'يدعم ملفات Excel (.xlsx) و CSV (UTF-8 / Windows-1256) المستخرجة من مسار (ورقة واحدة أو عدة أوراق/ملفات)، ويجمع الأشهر تلقائياً داخل المواظبة والسلوك وبوابة الإحصاءات بدون تكرار.',
+                        style: TextStyle(color: Colors.white70, fontSize: 11.5),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: monthCtrl,
+                        style: const TextStyle(color: Colors.white, fontSize: 13),
+                        decoration: InputDecoration(
+                          labelText: 'الشهر المرجعي (YYYY-MM، يُستخدم إذا لم يُذكر داخل الملف)',
+                          filled: true,
+                          fillColor: const Color(0xFF111827),
+                          border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(8)),
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      CheckboxListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        activeColor: const Color(0xFF10B981),
+                        value: preserveManualBase,
+                        title: const Text(
+                          'إضافة مجموع الأشهر فوق الساعات المدخلة يدوياً سابقاً',
+                          style: TextStyle(color: Colors.white, fontSize: 11.5),
+                        ),
+                        subtitle: const Text(
+                          'اتركه غير مفعّل إذا كانت الأشهر المستوردة تمثل جميع الغيابات منذ بداية الموسم.',
+                          style: TextStyle(color: Colors.white54, fontSize: 10.5),
+                        ),
+                        onChanged: (v) =>
+                            setDialogState(() => preserveManualBase = v ?? false),
+                      ),
+                      if (sortedMonths.isNotEmpty) ...[
+                        const Divider(color: Color(0xFF374151)),
+                        Text(
+                          '✅ الأشهر المستوردة حالياً (${globalMonthlyAbsenceRows.length} سجل):',
+                          style: const TextStyle(
+                              color: Color(0xFF34D399),
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.bold),
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: sortedMonths.map((mKey) {
+                            return InputChip(
+                              backgroundColor: const Color(0xFF111827),
+                              label: Text(
+                                '$mKey (${monthCounts[mKey]} تلميذ)',
+                                style: const TextStyle(
+                                    color: Colors.white, fontSize: 11),
+                              ),
+                              deleteIconColor: Colors.redAccent,
+                              onDeleted: () async {
+                                globalMonthlyAbsenceRows.removeWhere((o) =>
+                                o is Map &&
+                                    (o['month'] ?? '').toString().trim() == mKey);
+                                final prefs = await SharedPreferences.getInstance();
+                                await prefs.setString(
+                                    'saved_monthly_absence_data_${_schoolCode}_$_adminPhone',
+                                    jsonEncode(globalMonthlyAbsenceRows));
+                                await ConductBehaviorManager
+                                    .applyMonthlyAbsenceBreakdown(
+                                  schoolCode: _schoolCode,
+                                  monthlyRows: globalMonthlyAbsenceRows,
+                                  preserveManualBase: preserveManualBase,
+                                  removedMonth: mKey,
+                                );
+                                try {
+                                  await ScalableSchoolCloudService
+                                      .uploadBaseDataInChunks(
+                                    schoolCode: _schoolCode,
+                                    schoolName: _schoolName,
+                                    regionInfo: _regionInfo,
+                                    students: globalStudentsData,
+                                    tuteurs: globalTuteursDb,
+                                    teachers: globalProfsRows,
+                                    timetable: globalTimetableRows,
+                                    notes: globalNotesRows,
+                                    monthlyAbsence: globalMonthlyAbsenceRows,
+                                  ).timeout(const Duration(seconds: 12));
+                                } catch (_) {}
+                                if (mounted) {
+                                  setState(() {
+                                    _monthlyAbsenceStatus = globalMonthlyAbsenceRows
+                                        .isEmpty
+                                        ? 'لم يتم الاستيراد بعد'
+                                        : '✅ تم الاستيراد (${globalMonthlyAbsenceRows.length} سجل)';
+                                  });
+                                }
+                                setDialogState(() {});
+                              },
+                            );
+                          }).toList(),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                if (globalMonthlyAbsenceRows.isNotEmpty)
+                  TextButton(
+                    onPressed: () async {
+                      globalMonthlyAbsenceRows.clear();
+                      final prefs = await SharedPreferences.getInstance();
+                      await prefs.remove(
+                          'saved_monthly_absence_data_${_schoolCode}_$_adminPhone');
+                      await ConductBehaviorManager.applyMonthlyAbsenceBreakdown(
+                        schoolCode: _schoolCode,
+                        monthlyRows: const [],
+                        preserveManualBase: false,
+                        removedMonth: '*',
+                        sourceLabel: 'تفريغ جميع الأشهر المستوردة',
+                      );
+                      setState(
+                              () => _monthlyAbsenceStatus = 'لم يتم الاستيراد بعد');
+                      if (ctx.mounted) Navigator.pop(ctx);
+                    },
+                    child: const Text('تفريغ الكل',
+                        style: TextStyle(color: Colors.redAccent)),
+                  ),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child:
+                  const Text('إلغاء', style: TextStyle(color: Colors.grey)),
+                ),
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF15803D)),
+                  icon: const Icon(Icons.upload_file,
+                      size: 16, color: Colors.white),
+                  label: const Text('اختيار ملفات مسار',
+                      style: TextStyle(
+                          color: Colors.white, fontWeight: FontWeight.bold)),
+                  onPressed: () {
+                    final m = _normalizeMassarMonth(
+                      monthCtrl.text.trim(),
+                      DateFormat('yyyy-MM').format(DateTime.now()),
+                    );
+                    Navigator.pop(ctx);
+                    _importMonthlyAbsenceFiles(
+                      defaultMonth: m,
+                      preserveManualBase: preserveManualBase,
+                    );
+                  },
+                ),
               ],
-            ],
-          ),
-          actions: [
-            if (globalMonthlyAbsenceRows.isNotEmpty)
-              TextButton(
-                onPressed: () async {
-                  globalMonthlyAbsenceRows.clear();
-                  final prefs = await SharedPreferences.getInstance();
-                  await prefs.remove('saved_monthly_absence_data_${_schoolCode}_$_adminPhone');
-                  setState(() => _monthlyAbsenceStatus = 'لم يتم الاستيراد بعد');
-                  if (ctx.mounted) Navigator.pop(ctx);
-                },
-                child: const Text('تفريغ', style: TextStyle(color: Colors.redAccent)),
-              ),
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء', style: TextStyle(color: Colors.grey))),
-            ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF15803D)),
-              icon: const Icon(Icons.upload_file, size: 16, color: Colors.white),
-              label: const Text('اختيار ملفات مسار', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-              onPressed: () {
-                final m = monthCtrl.text.trim().isNotEmpty ? monthCtrl.text.trim() : DateFormat('yyyy-MM').format(DateTime.now());
-                Navigator.pop(ctx);
-                _importMonthlyAbsenceFiles(defaultMonth: m);
-              },
             ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }
 
-  Future<void> _importMonthlyAbsenceFiles({required String defaultMonth}) async {
+  Future<void> _importMonthlyAbsenceFiles({
+    required String defaultMonth,
+    bool preserveManualBase = false,
+  }) async {
     if (!_isMasterDevice) return;
     try {
-      const filesGroup = XTypeGroup(label: 'Massar Monthly Absence', extensions: ['xlsx', 'xls', 'csv']);
+      const filesGroup = XTypeGroup(
+        label: 'Massar Monthly Absence',
+        extensions: ['xlsx', 'xls', 'csv'],
+      );
       final files = await openFiles(acceptedTypeGroups: [filesGroup]);
       if (files.isEmpty) return;
       setState(() => _isLoading = true);
 
       int importedCount = 0;
       final List<dynamic> parsedRows = [];
+      final List<String> failedFiles = [];
+      final String importStamp = ConductBehaviorManager.formatNowTimestamp();
+      final String normalizedDefaultMonth = _normalizeMassarMonth(
+          defaultMonth, DateFormat('yyyy-MM').format(DateTime.now()));
 
       void parseRows(List<List<String>> rows, String sourceName) {
-        String curCls = sourceName.replaceAll(RegExp(r'\.(xlsx|xls|csv)$', caseSensitive: false), '').trim();
-        if (!globalStudentsData.any((s) => (s['class'] ?? '').toString().trim().toUpperCase() == curCls.toUpperCase())) {
+        String curCls = sourceName
+            .replaceAll(RegExp(r'\.(xlsx|xls|csv)$', caseSensitive: false), '')
+            .trim();
+        if (!globalStudentsData.any((s) =>
+        (s['class'] ?? '').toString().trim().toUpperCase() ==
+            curCls.toUpperCase())) {
           curCls = '';
         }
-        String detMonth = defaultMonth;
-        int unjCol = -1, jusCol = -1, totCol = -1, daysCol = -1, nameCol = -1;
+        String schoolYearHint = '';
+        String rawMonthText = '';
+        String detMonth = _normalizeMassarMonth(sourceName, normalizedDefaultMonth);
+
+        int unjCol = -1;
+        int jusCol = -1;
+        int unjDaysCol = -1;
+        int jusDaysCol = -1;
+        int totCol = -1;
+        int daysCol = -1;
+        int nameCol = -1;
+        int firstNameCol = -1;
+        int lastNameCol = -1;
         final List<int> dailyCols = [];
 
-        for (final row in rows) {
+        for (int rIdx = 0; rIdx < rows.length; rIdx++) {
+          final row = rows[rIdx];
           if (row.isEmpty) continue;
-          for (int c = 0; c < row.length; c++) {
-            final l = row[c].trim().toLowerCase();
-            if ((l.contains('القسم') || l == 'classe') && curCls.isEmpty) {
-              final inl = row[c].replaceAll(RegExp(r'(القسم|Classe|:|=)', caseSensitive: false), '').trim();
-              curCls = inl.isNotEmpty && !inl.contains('عدد') ? inl : (c + 1 < row.length ? row[c + 1].trim() : '');
+
+          if (unjCol == -1 && unjDaysCol == -1 && dailyCols.isEmpty) {
+            for (int c = 0; c < row.length; c++) {
+              final l = row[c].trim().toLowerCase();
+              if (l.contains('السنة الدراسية') || l.contains('الموسم')) {
+                final ymMatch = RegExp(r'(20\d{2}\s*[/\-]\s*20\d{2})')
+                    .firstMatch(_normalizeArabicDigits(row.join(' ')));
+                if (ymMatch != null) schoolYearHint = ymMatch.group(1)!;
+              }
+              if ((l.contains('القسم') || l == 'classe') && curCls.isEmpty) {
+                final inl = row[c]
+                    .replaceAll(RegExp(r'(القسم|Classe|:|=)', caseSensitive: false), '')
+                    .trim();
+                if (inl.isNotEmpty && !inl.contains('عدد')) {
+                  curCls = inl;
+                } else {
+                  for (int k = c + 1; k < row.length && k <= c + 4; k++) {
+                    final nxt = row[k].trim();
+                    if (nxt.isNotEmpty && nxt != ':' && !nxt.contains('عدد')) {
+                      curCls = nxt;
+                      break;
+                    }
+                  }
+                }
+              }
+              if (l.contains('الشهر') || l == 'شهر' || l.contains('mois')) {
+                final afterColon = row[c].contains(':')
+                    ? row[c].split(':').sublist(1).join(':').trim()
+                    : '';
+                if (afterColon.isNotEmpty) {
+                  rawMonthText = afterColon;
+                } else {
+                  for (int k = c + 1; k < row.length && k <= c + 4; k++) {
+                    final nxt = row[k].trim();
+                    if (nxt.isNotEmpty && nxt != ':') {
+                      rawMonthText = nxt;
+                      break;
+                    }
+                  }
+                }
+              }
             }
-            if (l.contains('الشهر') || l.contains('mois')) {
-              final mm = RegExp(r'(\d{4}[-/]\d{1,2}|\d{1,2}[-/]\d{4})').firstMatch(row.join(' '));
-              if (mm != null) detMonth = mm.group(1)!.replaceAll('/', '-');
+            if (rawMonthText.isNotEmpty) {
+              detMonth = _normalizeMassarMonth(
+                rawMonthText,
+                normalizedDefaultMonth,
+                schoolYearHint: schoolYearHint,
+              );
             }
           }
-          if (row.any((c) {
+
+          final bool isHeaderRow = row.any((c) {
             final l = c.trim().toLowerCase();
-            return l.contains('رقم التلميذ') || l.contains('رمز مسار') || l.contains('اسم التلميذ') || l == 'cne' || l == 'code';
-          })) {
-            unjCol = jusCol = totCol = daysCol = nameCol = -1;
+            return l.contains('رقم التلميذ') ||
+                l.contains('رمز مسار') ||
+                l.contains('رقم مسار') ||
+                l.contains('اسم التلميذ') ||
+                l.contains('إسم التلميذ') ||
+                l.contains('النسب بالعربية') ||
+                l == 'cne' ||
+                l == 'code';
+          });
+
+          if (isHeaderRow) {
+            unjCol = jusCol = unjDaysCol = jusDaysCol = totCol = daysCol = -1;
+            nameCol = firstNameCol = lastNameCol = -1;
             dailyCols.clear();
-            for (int c = 0; c < row.length; c++) {
-              final h = row[c].trim().toLowerCase();
-              if (h.contains('الاسم') || h.contains('إسم') || h.contains('النسب')) {
-                nameCol = c;
-              } else if (h.contains('غير مبرر') || h.contains('non justifi')) {
+
+            final nextRow = (rIdx + 1 < rows.length) ? rows[rIdx + 1] : const <String>[];
+            final int colCount = row.length > nextRow.length ? row.length : nextRow.length;
+            int totalGroupStart = -1;
+
+            for (int c = 0; c < colCount; c++) {
+              final hTop = (c < row.length ? row[c] : '').trim().toLowerCase();
+              final hSub = (c < nextRow.length ? nextRow[c] : '').trim().toLowerCase();
+              final h = _normalizeArabicDigits('$hTop $hSub').trim();
+
+              if (hTop.contains('النسب')) {
+                lastNameCol = c;
+              } else if (hTop.contains('الإسم') || hTop.contains('الاسم') || hTop.contains('إسم')) {
+                if (hTop.contains('الكامل') || hTop.contains('التلميذ')) {
+                  nameCol = c;
+                } else {
+                  firstNameCol = c;
+                }
+              } else if (hTop.contains('المجموع') || hTop == 'total') {
+                totalGroupStart = c;
+              } else if (h.contains('غير مبرر') ||
+                  h.contains('بدون مبرر') ||
+                  h.contains('non justifi') ||
+                  RegExp(r'\b(nj|n\.j)\b').hasMatch(h)) {
                 unjCol = c;
               } else if (h.contains('مبرر') || h.contains('justifi')) {
                 jusCol = c;
-              } else if (h.contains('مجموع') || h.contains('total') || h.contains('ساعات الغياب')) {
-                totCol = c;
-              } else if (h.contains('أيام') || h.contains('jours')) {
-                daysCol = c;
-              } else if (RegExp(r'^([1-9]|[12]\d|3[01])$').hasMatch(h)) {
+              } else if (RegExp(r'^([1-9]|[12]\d|3[01])$').hasMatch(_normalizeArabicDigits(hTop))) {
                 dailyCols.add(c);
+              }
+            }
+
+            // استخراج أعمدة المجموع الأربعة الرسمية في مسار: [يوم غير مبرر، يوم مبرر، ساعة غير مبرر، ساعة مبرر]
+            if (totalGroupStart != -1 && rIdx + 1 < rows.length) {
+              final List<int> daySummaryCols = [];
+              final List<int> hourSummaryCols = [];
+              final int endCol = (totalGroupStart + 6 < nextRow.length)
+                  ? totalGroupStart + 6
+                  : nextRow.length;
+              for (int c = totalGroupStart; c < endCol; c++) {
+                final sub = nextRow[c].trim();
+                if (sub == 'يوم' || sub.contains('يوم')) {
+                  daySummaryCols.add(c);
+                } else if (sub == 'ساعة' || sub.contains('ساعة') || sub.contains('ساعات')) {
+                  hourSummaryCols.add(c);
+                }
+              }
+              if (daySummaryCols.isNotEmpty) unjDaysCol = daySummaryCols[0];
+              if (daySummaryCols.length >= 2) jusDaysCol = daySummaryCols[1];
+              if (hourSummaryCols.isNotEmpty) unjCol = hourSummaryCols[0];
+              if (hourSummaryCols.length >= 2) jusCol = hourSummaryCols[1];
+              if (daySummaryCols.isNotEmpty || hourSummaryCols.isNotEmpty) {
+                rIdx++;
+              }
+            } else {
+              // حالة بديلة: إذا وُجدت أعمدة يوم/ساعة متتالية بدون عنوان "المجموع"
+              final List<int> daySummaryCols = [];
+              final List<int> hourSummaryCols = [];
+              for (int c = 0; c < nextRow.length; c++) {
+                final sub = nextRow[c].trim();
+                if (sub == 'يوم') daySummaryCols.add(c);
+                if (sub == 'ساعة') hourSummaryCols.add(c);
+              }
+              if (daySummaryCols.length >= 2 && hourSummaryCols.length >= 2) {
+                unjDaysCol = daySummaryCols[0];
+                jusDaysCol = daySummaryCols[1];
+                unjCol = hourSummaryCols[0];
+                jusCol = hourSummaryCols[1];
+                rIdx++;
               }
             }
             continue;
           }
+
           String code = '';
           int codeIdx = -1;
-          for (int c = 0; c < row.length; c++) {
-            final v = row[c].trim();
-            if (RegExp(r'^[A-Za-z]\d{8,10}$').hasMatch(v)) {
-              code = v.toUpperCase();
+          for (int c = 0; c < row.length && c <= 8; c++) {
+            final v = _normalizeArabicDigits(row[c]).trim().toUpperCase();
+            if (RegExp(r'^[A-Z]\d{7,11}$').hasMatch(v)) {
+              code = v;
               codeIdx = c;
               break;
             }
           }
           if (code.isEmpty) continue;
 
-          String stName = (nameCol != -1 && nameCol < row.length) ? row[nameCol].trim() : (codeIdx + 1 < row.length ? row[codeIdx + 1].trim() : '');
-          String stCls = curCls;
-          final stMatch = globalStudentsData.firstWhere((s) => (s['code'] ?? '').toString().trim().toUpperCase() == code, orElse: () => <String, dynamic>{});
-          if (stMatch is Map && stMatch.isNotEmpty) {
-            if (stCls.isEmpty) stCls = (stMatch['class'] ?? '').toString().trim();
-            if (stName.isEmpty) stName = (stMatch['name'] ?? stMatch['full_name'] ?? '').toString().trim();
+          String stName = '';
+          if (lastNameCol != -1 || firstNameCol != -1) {
+            final last = (lastNameCol != -1 && lastNameCol < row.length)
+                ? row[lastNameCol].trim()
+                : '';
+            final first = (firstNameCol != -1 && firstNameCol < row.length)
+                ? row[firstNameCol].trim()
+                : '';
+            stName = '$last $first'.trim();
+          } else if (nameCol != -1 && nameCol < row.length) {
+            stName = row[nameCol].trim();
+          } else if (codeIdx + 1 < row.length) {
+            stName = row[codeIdx + 1].trim();
           }
 
-          double pNum(int col) => (col >= 0 && col < row.length) ? (double.tryParse(row[col].replaceAll(',', '.').trim()) ?? 0.0) : 0.0;
-          double unj = pNum(unjCol), jus = pNum(jusCol), tot = pNum(totCol), days = pNum(daysCol);
-          if (dailyCols.isNotEmpty && tot == 0 && unj == 0) {
+          String stCls = curCls;
+          final stMatch = globalStudentsData.firstWhere(
+                (s) => (s['code'] ?? '').toString().trim().toUpperCase() == code,
+            orElse: () => <String, dynamic>{},
+          );
+          if (stMatch is Map && stMatch.isNotEmpty) {
+            if (stCls.isEmpty) stCls = (stMatch['class'] ?? '').toString().trim();
+            if (stName.isEmpty) {
+              stName = (stMatch['name'] ?? stMatch['full_name'] ?? '').toString().trim();
+            }
+          }
+
+          double pNum(int col) {
+            if (col < 0 || col >= row.length) return 0.0;
+            final clean = _normalizeArabicDigits(row[col])
+                .replaceAll(',', '.')
+                .replaceAll(RegExp(r'[^\d.]'), '')
+                .trim();
+            return double.tryParse(clean) ?? 0.0;
+          }
+
+          double unjDays = pNum(unjDaysCol);
+          double jusDays = pNum(jusDaysCol);
+          double unj = pNum(unjCol);
+          double jus = pNum(jusCol);
+          double tot = pNum(totCol);
+          double days = (unjDaysCol != -1 || jusDaysCol != -1)
+              ? (unjDays + jusDays)
+              : pNum(daysCol);
+
+          if (dailyCols.isNotEmpty &&
+              unjCol == -1 &&
+              jusCol == -1 &&
+              unjDaysCol == -1 &&
+              tot == 0) {
             for (final dc in dailyCols) {
               if (dc >= row.length) continue;
-              final v = row[dc].trim().toUpperCase();
+              final v = _normalizeArabicDigits(row[dc]).trim().toUpperCase();
               if (v.isEmpty || v == '0' || v == '-') continue;
               final n = double.tryParse(v.replaceAll(',', '.'));
-              if (n != null && n > 0) { tot += n; days += 1; }
-              else if (v.contains('A') || v.contains('غ')) { tot += 1; days += 1; }
+              if (n != null && n > 0) {
+                unj += n;
+              } else if (v.contains('X') || v.contains('A') || v.contains('غ')) {
+                unjDays += 1;
+              }
             }
-            unj = tot;
-          } else if (tot == 0 && (unj > 0 || jus > 0)) {
+            days = unjDays + jusDays;
+            tot = unj + jus;
+          } else if (tot == 0) {
             tot = unj + jus;
           } else if (unj == 0 && jus == 0 && tot > 0) {
             unj = tot;
           }
 
           parsedRows.add({
-            'code': code, 'name': stName, 'class': stCls.isEmpty ? 'غير محدد' : stCls,
-            'month': detMonth, 'unjustified_hours': unj, 'justified_hours': jus,
-            'total_hours': tot, 'absent_days': days, 'imported_at': DateFormat('yyyy-MM-dd HH:mm').format(DateTime.now()),
+            'code': code,
+            'name': stName,
+            'class': stCls.isEmpty ? 'غير محدد' : stCls,
+            'month': detMonth,
+            'unjustified_days': double.parse(unjDays.toStringAsFixed(2)),
+            'justified_days': double.parse(jusDays.toStringAsFixed(2)),
+            'unjustified_hours': double.parse(unj.toStringAsFixed(2)),
+            'justified_hours': double.parse(jus.toStringAsFixed(2)),
+            'total_hours': double.parse(tot.toStringAsFixed(2)),
+            'absent_days': double.parse(days.toStringAsFixed(2)),
+            'imported_at': importStamp,
           });
           importedCount++;
         }
       }
 
       for (final file in files) {
-        final bytes = await file.readAsBytes();
-        if (file.name.toLowerCase().endsWith('.csv')) {
-          String txt = utf8.decode(bytes, allowMalformed: true);
-          if (txt.startsWith('\ufeff')) txt = txt.substring(1);
-          final csv = CsvToListConverter(fieldDelimiter: txt.contains(';') ? ';' : ',', shouldParseNumbers: false).convert(txt);
-          parseRows(csv.map((r) => r.map((c) => c.toString().replaceAll('"', '').trim()).toList()).toList(), file.name);
-        } else {
-          final xl = Excel.decodeBytes(bytes);
-          for (final k in xl.tables.keys) {
-            final sh = xl.tables[k];
-            if (sh != null) parseRows(sh.rows.map((r) => r.map((c) => (c?.value?.toString() ?? '').trim()).toList()).toList(), k);
+        try {
+          final bytes = await file.readAsBytes();
+          if (bytes.isEmpty) {
+            failedFiles.add('${file.name} (ملف فارغ)');
+            continue;
           }
+          if (file.name.toLowerCase().endsWith('.csv')) {
+            String txt = _decodeCsvBytesSmart(bytes);
+            if (txt.startsWith('\ufeff')) txt = txt.substring(1);
+            final delim = txt.contains(';') ? ';' : ',';
+            final csv = CsvToListConverter(
+              fieldDelimiter: delim,
+              shouldParseNumbers: false,
+            ).convert(txt);
+            parseRows(
+              csv
+                  .map((r) => r
+                  .map((c) => c.toString().replaceAll('"', '').trim())
+                  .toList())
+                  .toList(),
+              file.name,
+            );
+          } else {
+            if (_isBinaryXls(bytes)) {
+              failedFiles.add(
+                  '${file.name} (صيغة Excel القديمة .xls — أعد حفظه بصيغة .xlsx)');
+              continue;
+            }
+            final xl = Excel.decodeBytes(bytes);
+            for (final k in xl.tables.keys) {
+              final sh = xl.tables[k];
+              if (sh != null && sh.rows.isNotEmpty) {
+                parseRows(
+                  sh.rows
+                      .map((r) => r.map((c) => _extractExcelCellText(c)).toList())
+                      .toList(),
+                  k,
+                );
+              }
+            }
+          }
+        } catch (err) {
+          failedFiles.add('${file.name} ($err)');
         }
       }
 
-      // دمج الغياب الشهري مع سجل المواظبة والسلوك الداخلي دون تكرار مع تسجيل التوقيت
-      final nowStamp = DateFormat('yyyy-MM-dd HH:mm').format(DateTime.now());
       for (final item in parsedRows) {
-        final c = (item['code'] ?? '').toString().trim();
+        final c = (item['code'] ?? '').toString().trim().toUpperCase();
+        final m = (item['month'] ?? '').toString().trim();
         globalMonthlyAbsenceRows.removeWhere((o) =>
-            (o['code'] ?? '').toString().toUpperCase() == c.toUpperCase() &&
-            (o['month'] ?? '').toString() == item['month']);
+        o is Map &&
+            (o['code'] ?? '').toString().trim().toUpperCase() == c &&
+            (o['month'] ?? '').toString().trim() == m);
         globalMonthlyAbsenceRows.add(item);
-
-        if (c.isNotEmpty) {
-          final currentRec = ConductBehaviorManager.getRecord(c);
-          final double newUnj = (item['unjustified_hours'] as num?)?.toDouble() ?? 0.0;
-          final double newJus = (item['justified_hours'] as num?)?.toDouble() ?? 0.0;
-          final double curUnj = (currentRec['unjustified_hours'] as num?)?.toDouble() ?? 0.0;
-          final double curJus = (currentRec['justified_hours'] as num?)?.toDouble() ?? 0.0;
-          if (newUnj > curUnj || newJus > curJus) {
-            currentRec['unjustified_hours'] = newUnj > curUnj ? newUnj : curUnj;
-            currentRec['justified_hours'] = newJus > curJus ? newJus : curJus;
-            currentRec['updated_at'] = nowStamp;
-            final log = List<dynamic>.from(currentRec['history_log'] is List ? currentRec['history_log'] as List : []);
-            log.insert(0, {
-              'timestamp': nowStamp,
-              'source': 'غياب شهري مسار (${item['month']})',
-              'new_unj': currentRec['unjustified_hours'],
-              'new_jus': currentRec['justified_hours'],
-            });
-            currentRec['history_log'] = log.take(30).toList();
-            ConductBehaviorManager.records[c] = currentRec;
-          }
-        }
       }
-      await ConductBehaviorManager.saveToStorage(_schoolCode);
+
+      final updatedConductCount =
+      await ConductBehaviorManager.applyMonthlyAbsenceBreakdown(
+        schoolCode: _schoolCode,
+        monthlyRows: globalMonthlyAbsenceRows,
+        preserveManualBase: preserveManualBase,
+        sourceLabel: 'استيراد الغياب الشهري (مسار)',
+      );
 
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('saved_monthly_absence_data_${_schoolCode}_$_adminPhone', jsonEncode(globalMonthlyAbsenceRows));
+      await prefs.setString(
+          'saved_monthly_absence_data_${_schoolCode}_$_adminPhone',
+          jsonEncode(globalMonthlyAbsenceRows));
       try {
         await ScalableSchoolCloudService.uploadBaseDataInChunks(
-          schoolCode: _schoolCode, schoolName: _schoolName, regionInfo: _regionInfo,
-          students: globalStudentsData, tuteurs: globalTuteursDb, teachers: globalProfsRows,
-          timetable: globalTimetableRows, notes: globalNotesRows, monthlyAbsence: globalMonthlyAbsenceRows,
+          schoolCode: _schoolCode,
+          schoolName: _schoolName,
+          regionInfo: _regionInfo,
+          students: globalStudentsData,
+          tuteurs: globalTuteursDb,
+          teachers: globalProfsRows,
+          timetable: globalTimetableRows,
+          notes: globalNotesRows,
+          monthlyAbsence: globalMonthlyAbsenceRows,
         ).timeout(const Duration(seconds: 12));
       } catch (_) {}
 
-      setState(() {
-        _isLoading = false;
-        _monthlyAbsenceStatus = importedCount > 0 ? '✅ تم الاستيراد (${globalMonthlyAbsenceRows.length} سجل)' : '⚠️ لا توجد سجلات صالحة';
-      });
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('✅ تم استيراد $importedCount سجل غياب شهري للإحصاءات'), backgroundColor: Colors.green));
+        setState(() {
+          _monthlyAbsenceStatus = importedCount > 0
+              ? '✅ تم الاستيراد (${globalMonthlyAbsenceRows.length} سجل | آخر تحيين: $importStamp)'
+              : '⚠️ لا توجد سجلات صالحة';
+        });
+        final msg = StringBuffer(
+          '✅ تم استيراد $importedCount سجل غياب شهري وتحديث المواظبة والسلوك لـ $updatedConductCount تلميذ (تراكمياً حسب الأشهر).',
+        );
+        if (failedFiles.isNotEmpty) {
+          msg.writeln('\n⚠️ ملفات تعذرت قراءتها:');
+          for (final ff in failedFiles) {
+            msg.writeln('• $ff');
+          }
+        }
+        showDialog(
+          context: context,
+          builder: (ctx) => Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              backgroundColor: const Color(0xFF1F2937),
+              title: Text(
+                failedFiles.isEmpty
+                    ? '✅ اكتمل دمج الغياب الشهري'
+                    : '⚠️ اكتمل مع تنبيهات',
+                style: TextStyle(
+                  color: failedFiles.isEmpty
+                      ? const Color(0xFF34D399)
+                      : const Color(0xFFFDE047),
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              content: SingleChildScrollView(
+                child: Text(msg.toString(),
+                    style: const TextStyle(
+                        color: Colors.white, fontSize: 12.5, height: 1.45)),
+              ),
+              actions: [
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF15803D)),
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('موافق',
+                      style: TextStyle(color: Colors.white)),
+                ),
+              ],
+            ),
+          ),
+        );
       }
     } catch (e) {
-      setState(() => _isLoading = false);
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('❌ خطأ: $e'), backgroundColor: Colors.red));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('❌ خطأ: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
     }
   }
   Widget _buildActionCard({required String title, required String subtitle, required IconData icon, required Color color, required VoidCallback onTap}) {
     return Card(
-      color: const Color(0xFF1F2937),
+      color: AppThemeHelper.surface(context),
       elevation: 2,
       margin: const EdgeInsets.only(bottom: 12),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: AppThemeHelper.border(context), width: 0.8),
+      ),
       child: ListTile(
-        leading: CircleAvatar(backgroundColor: color.withValues(alpha: 0.2), child: Icon(icon, color: color)),
-        title: Text(title, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-        subtitle: Text(subtitle, style: const TextStyle(color: Colors.white70, fontSize: 12)),
-        trailing: const Icon(Icons.arrow_forward_ios, size: 16, color: Colors.white54),
+        leading: CircleAvatar(backgroundColor: color.withValues(alpha: 0.18), child: Icon(icon, color: color)),
+        title: Text(title, style: TextStyle(color: AppThemeHelper.textPrimary(context), fontWeight: FontWeight.bold)),
+        subtitle: Text(subtitle, style: TextStyle(color: AppThemeHelper.textSecondary(context), fontSize: 12)),
+        trailing: Icon(Icons.arrow_forward_ios, size: 16, color: AppThemeHelper.textSecondary(context)),
         onTap: onTap,
       ),
     );
@@ -11829,7 +14578,10 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
       });
 
       int totalCount = 0;
-      String content = utf8.decode(bytes, allowMalformed: true);
+      String content = _decodeCsvBytesSmart(bytes);
+      if (content.startsWith('\ufeff')) {
+        content = content.substring(1);
+      }
       List<String> lines = content.split(RegExp(r'\r\n|\n|\r'));
 
       Map<String, Map<String, String>> tempTuteurDb = {};
@@ -12062,8 +14814,9 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
                   ? oldSt['massar_pass_eleve'].toString()
                   : 'XXXXX');
 
-              String gender = (row.length > 4 && row[4] != null) ? row[4]!.value.toString().trim() : 'ذكر';
-              String birthDate = (row.length > 5 && row[5] != null) ? row[5]!.value.toString().trim() : '';
+              String gender = (row.length > 4 && row[4] != null) ? _extractExcelCellText(row[4]).trim() : 'ذكر';
+              if (gender.isEmpty) gender = 'ذكر';
+              String birthDate = (row.length > 5 && row[5] != null) ? _extractExcelCellText(row[5]).trim() : '';
               String birthPlace = (row.length > 6 && row[6] != null) ? row[6]!.value.toString().trim() : '';
 
               loadedData.add({
@@ -12176,6 +14929,7 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
       globalNotesRows.clear();
       globalSubjectModels.clear();
       globalMonthlyAbsenceRows.clear();
+      globalPendingMassarEdits.clear();
 
       String storageKey = '${_schoolCode}_$_adminPhone';
       await prefs.remove('saved_students_db_$storageKey');
@@ -12216,6 +14970,8 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
           'notes_chunks': 0,
           'teachers_chunks': 0,
           'timetable_chunks': 0,
+          'monthly_absence_chunks': 0,
+          'pending_massar': [],
           'students_db': [],
           'tuteurs_db': {},
           'teachers_db': [],
@@ -12253,6 +15009,531 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
     }
   }
 
+  void _showConductTimestampsDialog() {
+    String query = '';
+    String filterMode = 'all'; // 'all' | 'updated' | 'never'
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (dialogCtx, setDState) {
+          final qNorm = _normArKey(query);
+          final items = globalStudentsData.where((raw) {
+            if (raw is! Map) return false;
+            final code = (raw['code'] ?? '').toString().trim().toUpperCase();
+            final name = (raw['name'] ?? raw['full_name'] ?? '').toString();
+            final cls = (raw['class'] ?? '').toString();
+            final rec = ConductBehaviorManager.getRecord(code);
+            final updatedAt = (rec['updated_at'] ?? '').toString().trim();
+
+            if (filterMode == 'updated' && updatedAt.isEmpty) return false;
+            if (filterMode == 'never' && updatedAt.isNotEmpty) return false;
+            if (qNorm.isEmpty) return true;
+            return _normArKey('$name $cls $code').contains(qNorm);
+          }).toList()
+            ..sort((a, b) {
+              final ca = (a['code'] ?? '').toString().trim().toUpperCase();
+              final cb = (b['code'] ?? '').toString().trim().toUpperCase();
+              final ta = (ConductBehaviorManager.getRecord(ca)['updated_at'] ?? '').toString();
+              final tb = (ConductBehaviorManager.getRecord(cb)['updated_at'] ?? '').toString();
+              return tb.compareTo(ta);
+            });
+
+          return Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              backgroundColor: const Color(0xFF1F2937),
+              title: const Row(
+                children: [
+                  Icon(Icons.schedule, color: Color(0xFFFDE047), size: 22),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '⏱️ سجل توقيت آخر تعديل للغياب والسلوك',
+                      style: TextStyle(
+                          color: Color(0xFFFDE047),
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: 560,
+                height: 460,
+                child: Column(
+                  children: [
+                    TextField(
+                      onChanged: (v) => setDState(() => query = v),
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
+                      decoration: InputDecoration(
+                        hintText: 'ابحث باسم التلميذ، القسم، أو رمز مسار...',
+                        hintStyle: const TextStyle(color: Colors.white54, fontSize: 11.5),
+                        prefixIcon: const Icon(Icons.search, color: Color(0xFF38BDF8), size: 18),
+                        filled: true,
+                        fillColor: const Color(0xFF111827),
+                        isDense: true,
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        ChoiceChip(
+                          label: const Text('الكل', style: TextStyle(fontSize: 11)),
+                          selected: filterMode == 'all',
+                          selectedColor: const Color(0xFFFDE047),
+                          backgroundColor: const Color(0xFF111827),
+                          labelStyle: TextStyle(
+                            color: filterMode == 'all' ? Colors.black : Colors.white,
+                            fontWeight: FontWeight.bold,
+                          ),
+                          onSelected: (_) => setDState(() => filterMode = 'all'),
+                        ),
+                        ChoiceChip(
+                          label: const Text('محيّن', style: TextStyle(fontSize: 11)),
+                          selected: filterMode == 'updated',
+                          selectedColor: const Color(0xFF34D399),
+                          backgroundColor: const Color(0xFF111827),
+                          labelStyle: TextStyle(
+                            color: filterMode == 'updated' ? Colors.black : Colors.white,
+                            fontWeight: FontWeight.bold,
+                          ),
+                          onSelected: (_) => setDState(() => filterMode = 'updated'),
+                        ),
+                        ChoiceChip(
+                          label: const Text('لم يُحيّن بعد', style: TextStyle(fontSize: 11)),
+                          selected: filterMode == 'never',
+                          selectedColor: const Color(0xFFF59E0B),
+                          backgroundColor: const Color(0xFF111827),
+                          labelStyle: TextStyle(
+                            color: filterMode == 'never' ? Colors.black : Colors.white,
+                            fontWeight: FontWeight.bold,
+                          ),
+                          onSelected: (_) => setDState(() => filterMode = 'never'),
+                        ),
+                        Text(
+                          '(${items.length} تلميذ)',
+                          style: const TextStyle(color: Colors.white70, fontSize: 11),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: items.isEmpty
+                          ? const Center(
+                        child: Text(
+                          'لا توجد سجلات مطابقة.',
+                          style: TextStyle(color: Colors.white60, fontSize: 12.5),
+                        ),
+                      )
+                          : ListView.builder(
+                        itemCount: items.length,
+                        itemBuilder: (c, idx) {
+                          final st = Map<String, dynamic>.from(items[idx] as Map);
+                          final code = (st['code'] ?? '').toString().trim().toUpperCase();
+                          final name = (st['name'] ?? st['full_name'] ?? '').toString();
+                          final cls = (st['class'] ?? '').toString();
+                          final rec = ConductBehaviorManager.getRecord(code);
+                          final updatedAt = (rec['updated_at'] ?? '').toString().trim();
+                          final unj = (rec['unjustified_hours'] as num?)?.toDouble() ?? 0.0;
+                          final jus = (rec['justified_hours'] as num?)?.toDouble() ?? 0.0;
+                          final mb = rec['monthly_breakdown'] is Map
+                              ? Map<String, dynamic>.from(rec['monthly_breakdown'] as Map)
+                              : <String, dynamic>{};
+                          final sortedMonths = mb.keys.toList()..sort();
+                          final hist = rec['history_log'] is List
+                              ? List<dynamic>.from(rec['history_log'] as List)
+                              : <dynamic>[];
+
+                          return Card(
+                            color: const Color(0xFF111827),
+                            margin: const EdgeInsets.symmetric(vertical: 4),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              side: BorderSide(
+                                color: updatedAt.isNotEmpty
+                                    ? const Color(0xFF10B981).withValues(alpha: 0.45)
+                                    : const Color(0xFF374151),
+                              ),
+                            ),
+                            child: ExpansionTile(
+                              tilePadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                              childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                              iconColor: const Color(0xFFFDE047),
+                              collapsedIconColor: Colors.white54,
+                              title: Text(
+                                '$name ($cls)',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              subtitle: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'غير مبرر: $unj س | مبرر: $jus س | مسار: $code',
+                                    style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 10.5),
+                                  ),
+                                  Text(
+                                    updatedAt.isNotEmpty
+                                        ? '🕒 آخر تعديل: $updatedAt'
+                                        : '⚠️ لم يتم تحيين الغياب بعد',
+                                    style: TextStyle(
+                                      color: updatedAt.isNotEmpty
+                                          ? const Color(0xFF34D399)
+                                          : const Color(0xFFFBBF24),
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              trailing: IconButton(
+                                tooltip: 'إضافة / تعديل الساعات',
+                                icon: const Icon(Icons.edit_calendar, color: Color(0xFFFDE047), size: 20),
+                                onPressed: () {
+                                  _showConductManualUpdateDialog(
+                                    st,
+                                        () {
+                                      setDState(() {});
+                                      if (mounted) setState(() {});
+                                    },
+                                  );
+                                },
+                              ),
+                              children: [
+                                if (sortedMonths.isNotEmpty) ...[
+                                  Align(
+                                    alignment: Alignment.centerRight,
+                                    child: Wrap(
+                                      spacing: 6,
+                                      runSpacing: 4,
+                                      children: sortedMonths.map((mKey) {
+                                        final mMap = mb[mKey] is Map
+                                            ? Map<String, dynamic>.from(mb[mKey] as Map)
+                                            : <String, dynamic>{};
+                                        return Chip(
+                                          backgroundColor: const Color(0xFF1F2937),
+                                          visualDensity: VisualDensity.compact,
+                                          label: Text(
+                                            '$mKey: ${mMap['unj'] ?? 0}غ / ${mMap['jus'] ?? 0}م',
+                                            style: const TextStyle(color: Colors.white, fontSize: 10),
+                                          ),
+                                        );
+                                      }).toList(),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                ],
+                                if (hist.isEmpty)
+                                  const Align(
+                                    alignment: Alignment.centerRight,
+                                    child: Text(
+                                      'لا توجد تعديلات مسجلة في التاريخ الزمني بعد.',
+                                      style: TextStyle(color: Colors.white54, fontSize: 11),
+                                    ),
+                                  )
+                                else
+                                  Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: hist.map((rawH) {
+                                      if (rawH is! Map) return const SizedBox.shrink();
+                                      final h = Map<String, dynamic>.from(rawH);
+                                      final ts = (h['timestamp'] ?? '').toString();
+                                      final src = (h['source'] ?? 'تعديل').toString();
+                                      final oldU = h['old_unj'];
+                                      final newU = h['new_unj'] ?? 0;
+                                      final oldJ = h['old_jus'];
+                                      final newJ = h['new_jus'] ?? 0;
+                                      final dU = (h['delta_unj'] as num?)?.toDouble();
+                                      final deltaTxt = dU == null
+                                          ? ''
+                                          : (dU >= 0 ? ' (+$dU)' : ' ($dU)');
+                                      final note = (h['note'] ?? '').toString().trim();
+
+                                      return Container(
+                                        width: double.infinity,
+                                        margin: const EdgeInsets.only(bottom: 4),
+                                        padding: const EdgeInsets.all(6),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFF1F2937),
+                                          borderRadius: BorderRadius.circular(6),
+                                        ),
+                                        child: Text(
+                                          '• [$ts] $src\n'
+                                              '  غير مبرر: ${oldU ?? '-'} ← $newU س$deltaTxt | مبرر: ${oldJ ?? '-'} ← $newJ س'
+                                              '${note.isNotEmpty ? '\n  ملاحظة: $note' : ''}',
+                                          style: const TextStyle(color: Colors.white70, fontSize: 10.5, height: 1.35),
+                                        ),
+                                      );
+                                    }).toList(),
+                                  ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('إغلاق', style: TextStyle(color: Color(0xFF38BDF8))),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  void _showConductManualUpdateDialog(
+      Map<String, dynamic> student,
+      VoidCallback onSaved,
+      ) {
+    final code = (student['code'] ?? '').toString().trim().toUpperCase();
+    final name = (student['name'] ?? student['full_name'] ?? '').toString();
+    final cls = (student['class'] ?? '').toString();
+    final rec = ConductBehaviorManager.getRecord(code);
+    final oldUnj = (rec['unjustified_hours'] as num?)?.toDouble() ?? 0.0;
+    final oldJus = (rec['justified_hours'] as num?)?.toDouble() ?? 0.0;
+    final lastTs = (rec['updated_at'] ?? '').toString().trim();
+
+    String mode = 'add'; // 'add' | 'replace'
+    final unjCtrl = TextEditingController(text: '0');
+    final jusCtrl = TextEditingController(text: '0');
+    final noteCtrl = TextEditingController();
+    final messenger = ScaffoldMessenger.of(context);
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (dCtx, setDState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            backgroundColor: const Color(0xFF1F2937),
+            title: Text(
+              '🕒 تحيين ساعات الغياب: $name',
+              style: const TextStyle(
+                color: Color(0xFFFDE047),
+                fontSize: 14,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'القسم: $cls | رمز مسار: $code',
+                    style: const TextStyle(color: Colors.white70, fontSize: 11.5),
+                  ),
+                  const SizedBox(height: 6),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF111827),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: lastTs.isNotEmpty
+                            ? const Color(0xFF34D399)
+                            : const Color(0xFFF59E0B),
+                      ),
+                    ),
+                    child: Text(
+                      'الرصيد الحالي: $oldUnj س غير مبررة | $oldJus س مبررة\n'
+                          '${lastTs.isNotEmpty ? "آخر تعديل: $lastTs" : "⚠️ لم يتم تحيين هذا السجل مسبقاً"}',
+                      style: TextStyle(
+                        color: lastTs.isNotEmpty
+                            ? const Color(0xFF34D399)
+                            : const Color(0xFFFBBF24),
+                        fontSize: 11.5,
+                        height: 1.4,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      ChoiceChip(
+                        label: const Text('إضافة (+) فوق الرصيد', style: TextStyle(fontSize: 11)),
+                        selected: mode == 'add',
+                        selectedColor: const Color(0xFF10B981),
+                        backgroundColor: const Color(0xFF111827),
+                        labelStyle: TextStyle(
+                          color: mode == 'add' ? Colors.black : Colors.white,
+                          fontWeight: FontWeight.bold,
+                        ),
+                        onSelected: (_) {
+                          setDState(() {
+                            mode = 'add';
+                            unjCtrl.text = '0';
+                            jusCtrl.text = '0';
+                          });
+                        },
+                      ),
+                      ChoiceChip(
+                        label: const Text('تعديل الإجمالي مباشرة', style: TextStyle(fontSize: 11)),
+                        selected: mode == 'replace',
+                        selectedColor: const Color(0xFF38BDF8),
+                        backgroundColor: const Color(0xFF111827),
+                        labelStyle: TextStyle(
+                          color: mode == 'replace' ? Colors.black : Colors.white,
+                          fontWeight: FontWeight.bold,
+                        ),
+                        onSelected: (_) {
+                          setDState(() {
+                            mode = 'replace';
+                            unjCtrl.text = '$oldUnj';
+                            jusCtrl.text = '$oldJus';
+                          });
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: unjCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          style: const TextStyle(color: Colors.white, fontSize: 13),
+                          decoration: InputDecoration(
+                            labelText: mode == 'add' ? 'إضافة غير مبرر (س)' : 'إجمالي غير مبرر (س)',
+                            filled: true,
+                            fillColor: const Color(0xFF111827),
+                            isDense: true,
+                            border: const OutlineInputBorder(),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: jusCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          style: const TextStyle(color: Colors.white, fontSize: 13),
+                          decoration: InputDecoration(
+                            labelText: mode == 'add' ? 'إضافة مبرر (س)' : 'إجمالي مبرر (س)',
+                            filled: true,
+                            fillColor: const Color(0xFF111827),
+                            isDense: true,
+                            border: const OutlineInputBorder(),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: noteCtrl,
+                    style: const TextStyle(color: Colors.white, fontSize: 12),
+                    decoration: const InputDecoration(
+                      labelText: 'سبب / ملاحظة (مثال: غياب أسبوع 16 نونبر)',
+                      filled: true,
+                      fillColor: Color(0xFF111827),
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('إلغاء', style: TextStyle(color: Colors.grey)),
+              ),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF15803D)),
+                icon: const Icon(Icons.save, size: 15, color: Colors.white),
+                label: const Text(
+                  'حفظ مع التوقيت',
+                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                ),
+                onPressed: () async {
+                  final inputUnj = double.tryParse(
+                      _normalizeArabicDigits(unjCtrl.text).replaceAll(',', '.').trim()) ??
+                      0.0;
+                  final inputJus = double.tryParse(
+                      _normalizeArabicDigits(jusCtrl.text).replaceAll(',', '.').trim()) ??
+                      0.0;
+
+                  final double newUnj = double.parse(
+                    (mode == 'add' ? (oldUnj + inputUnj) : inputUnj)
+                        .clamp(0.0, 9999.0)
+                        .toStringAsFixed(2),
+                  );
+                  final double newJus = double.parse(
+                    (mode == 'add' ? (oldJus + inputJus) : inputJus)
+                        .clamp(0.0, 9999.0)
+                        .toStringAsFixed(2),
+                  );
+
+                  final mb = rec['monthly_breakdown'] is Map
+                      ? Map<String, dynamic>.from(rec['monthly_breakdown'] as Map)
+                      : <String, dynamic>{};
+                  if (mb.isEmpty) {
+                    rec['manual_base_unj'] = newUnj;
+                    rec['manual_base_jus'] = newJus;
+                  } else {
+                    final oldBaseU = (rec['manual_base_unj'] as num?)?.toDouble() ?? 0.0;
+                    final oldBaseJ = (rec['manual_base_jus'] as num?)?.toDouble() ?? 0.0;
+                    rec['manual_base_unj'] =
+                        double.parse((oldBaseU + (newUnj - oldUnj)).toStringAsFixed(2));
+                    rec['manual_base_jus'] =
+                        double.parse((oldBaseJ + (newJus - oldJus)).toStringAsFixed(2));
+                  }
+
+                  rec['unjustified_hours'] = newUnj;
+                  rec['justified_hours'] = newJus;
+                  final nowStamp = ConductBehaviorManager.formatNowTimestamp();
+                  ConductBehaviorManager.appendHistoryEntry(
+                    rec,
+                    source: mode == 'add' ? 'إضافة ساعات غياب يدوياً' : 'تعديل إجمالي الغياب يدوياً',
+                    oldUnj: oldUnj,
+                    newUnj: newUnj,
+                    oldJus: oldJus,
+                    newJus: newJus,
+                    note: noteCtrl.text.trim(),
+                    timestamp: nowStamp,
+                  );
+
+                  ConductBehaviorManager.records[code] = rec;
+                  ConductBehaviorManager.lastUpdatedLabel = 'آخر تحيين يدوي: $nowStamp';
+                  await ConductBehaviorManager.saveToStorage(_schoolCode);
+
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  onSaved();
+                  messenger.showSnackBar(
+                    SnackBar(
+                      content: Text('✅ تم تحديث غياب $name بتاريخ $nowStamp'),
+                      backgroundColor: Colors.green,
+                    ),
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Directionality(
@@ -12265,8 +15546,8 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
           elevation: 0,
         ),
         body: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(colors: [Color(0xFF1E1B4B), Color(0xFF111827)], begin: Alignment.topCenter, end: Alignment.bottomCenter),
+          decoration: BoxDecoration(
+            gradient: AppThemeHelper.pageGradient(context),
           ),
           child: ListView(
             padding: const EdgeInsets.all(16.0),
@@ -12278,12 +15559,16 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
                 style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFDC2626), padding: const EdgeInsets.symmetric(vertical: 12), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10))),
               ),
               const SizedBox(height: 24),
-              const Text('البيانات الأساسية (التلاميذ والأولياء)', style: TextStyle(color: Color(0xFF38BDF8), fontWeight: FontWeight.bold, fontSize: 14)),
+              Text('البيانات الأساسية (التلاميذ والأولياء)', style: TextStyle(color: AppThemeHelper.accentLink(context), fontWeight: FontWeight.bold, fontSize: 14)),
               const SizedBox(height: 10),
 
               Container(
                 padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
-                decoration: BoxDecoration(color: const Color(0xFF1F2937), borderRadius: BorderRadius.circular(10)),
+                decoration: BoxDecoration(
+                  color: AppThemeHelper.surface(context),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: AppThemeHelper.border(context), width: 0.8),
+                ),
                 child: _isLoading
                     ? const Center(child: CircularProgressIndicator(color: Color(0xFF38BDF8)))
                     : Row(
@@ -12467,7 +15752,7 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
                             ListTile(
                               leading: const Icon(Icons.upload_file, color: Color(0xFF10B981)),
                               title: const Text('2. استيراد ملف الإكسل المعبأ', style: TextStyle(color: Colors.white, fontSize: 13)),
-                              subtitle: const Text('يحسب النقط على 20 ويربطها فوراً ببطاقة التلميذ', style: TextStyle(color: Colors.grey, fontSize: 11)),
+                              subtitle: const Text('يحسب النقط على 20 ويربطها فوراً ببطاقة التلميذ مع حفظ التوقيت', style: TextStyle(color: Colors.grey, fontSize: 11)),
                               onTap: () async {
                                 final messenger = ScaffoldMessenger.of(context);
                                 Navigator.pop(ctx);
@@ -12479,7 +15764,16 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
                                 );
                               },
                             ),
-
+                            const Divider(color: Color(0xFF374151)),
+                            ListTile(
+                              leading: const Icon(Icons.history, color: Color(0xFF38BDF8)),
+                              title: const Text('3. سجل توقيت آخر تحيين للغياب (لكل تلميذ)', style: TextStyle(color: Colors.white, fontSize: 13)),
+                              subtitle: const Text('يعرض التاريخ والساعة الدقيقة لكل تعديل قبل إضافة ساعات جديدة', style: TextStyle(color: Colors.grey, fontSize: 11)),
+                              onTap: () {
+                                Navigator.pop(ctx);
+                                _showConductTimestampsDialog();
+                              },
+                            ),
                           ],
                         ),
                         actions: [
@@ -12622,17 +15916,20 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
     }
   }
   Widget _buildTeacherTileItem(Map<String, dynamic> teacher) {
+    final String tName = (teacher['name'] ?? '').toString();
     final bool isSelected = _selectedTeacherCodes.contains(teacher['code']);
     final bool isNotesFilled = _isTeacherNotesFilled(teacher);
     final bool isConcerned = _isTeacherConcernedWithExam1(teacher);
     final bool needsReminder = isConcerned && !isNotesFilled;
+    final String todayStr = DateFormat('yyyy-MM-dd').format(DateTime.now());
+    final String? leaveReason = TeacherLeaveService.getLeaveReasonOnDate(tName, todayStr);
 
-    // تحديد لون بطاقة الأستاذ (محدد بالأخضر / محتاج تذكير بالأحمر / عادي)
     final Color cardColor = isSelected
         ? const Color(0xFF15803D)
-        : (needsReminder ? const Color(0xFF7F1D1D) : const Color(0xFF374151));
+        : (leaveReason != null
+        ? const Color(0xFF78350F)
+        : (needsReminder ? const Color(0xFF7F1D1D) : const Color(0xFF374151)));
 
-    // جلب أعداد الأقسام/المواد الممسوكة وغير الممسوكة
     var counts = _getTeacherNotesCounts(teacher);
     int enteredCount = counts['entered']!;
     int notEnteredCount = counts['notEntered']!;
@@ -12642,18 +15939,20 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
       margin: const EdgeInsets.symmetric(vertical: 4),
       child: Stack(
         children: [
-          // حقل معلومات الأستاذ والتفاعل عند الضغط والضغط المطول للنسخ
           ListTile(
             contentPadding: const EdgeInsets.only(right: 12, left: 36, top: 4, bottom: 4),
             title: Text(
-              teacher['name'] ?? '',
+              tName,
               style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
             ),
             subtitle: Text(
-              '${teacher['subject'] ?? ''}',
+              leaveReason != null ? '${teacher['subject'] ?? ''} • $leaveReason' : '${teacher['subject'] ?? ''}',
               style: TextStyle(
-                color: isSelected ? Colors.white70 : const Color(0xFF38BDF8),
+                color: leaveReason != null
+                    ? const Color(0xFFFDE047)
+                    : (isSelected ? Colors.white70 : const Color(0xFF38BDF8)),
                 fontSize: 10,
+                fontWeight: leaveReason != null ? FontWeight.bold : FontWeight.normal,
               ),
             ),
             onTap: () {
@@ -12671,7 +15970,6 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
                 });
               }
             },
-            // 🟢 ميزة نسخ رقم الأستاذ فور الضغط المطول على بطاقته
             onLongPress: () {
               String phone = (teacher['رقم الهاتف'] ?? teacher['phone'] ?? teacher['الهاتف'] ?? '').toString();
               if (phone.isNotEmpty && phone != 'غير متوفر' && phone != 'null') {
@@ -12682,8 +15980,6 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
               }
             },
           ),
-
-          // 🟠 النقطة البرتقالية أعلى اليسار (تم تصغير الحجم لتطابق بوابة أولياء الأمور)
           if (notEnteredCount > 0)
             Positioned(
               top: 6,
@@ -12700,8 +15996,6 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
                 ),
               ),
             ),
-
-          // 🟢 النقطة الخضراء أسفل اليسار (تم تصغير الحجم لتطابق بوابة أولياء الأمور)
           if (enteredCount > 0)
             Positioned(
               bottom: 6,
@@ -12766,7 +16060,10 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
   Map<String, dynamic> _teacherLogs = {};
   bool _showingNoPhoneOnly = false;
   StreamSubscription<DocumentSnapshot>? _teachersDocSubscription;
+  StreamSubscription<QuerySnapshot>? _teacherArchiveSubscription;
   String _currentAdminName = 'الإدارة';
+  String _currentSchoolCode = 'XYZ';
+  String? _pendingWhatsAppTeacherCode;
 
   String _cleanTeacherPhoneForCallOrSms(String raw) {
     String cleaned = raw.trim().replaceAll(RegExp(r'\.0+$'), '').replaceAll(RegExp(r'[^\d+]'), '');
@@ -12824,6 +16121,7 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadCurrentAdminName();
     _loadTeachersSchoolInfo();
     _loadNotesDataFromMemory();
@@ -12832,6 +16130,15 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _refreshTeachersData(showSnackBar: false);
     });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _pendingWhatsAppTeacherCode != null) {
+      final tCode = _pendingWhatsAppTeacherCode!;
+      _pendingWhatsAppTeacherCode = null;
+      _showTeacherWhatsAppConfirmationDialog(tCode);
+    }
   }
 
   Future<void> _loadCurrentAdminName() async {
@@ -12885,6 +16192,8 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
   Future<void> _listenToTeachersCloudRealtimeChanges() async {
     final prefs = await SharedPreferences.getInstance();
     String schoolCode = (prefs.getString('school_code') ?? 'XYZ').trim();
+    _currentSchoolCode = schoolCode.isEmpty ? 'XYZ' : schoolCode;
+    await TeacherLeaveService.load(_currentSchoolCode);
     if (schoolCode.isEmpty) return;
 
     _teachersDocSubscription?.cancel();
@@ -12906,7 +16215,8 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
       }
     });
 
-    FirebaseFirestore.instance
+    _teacherArchiveSubscription?.cancel();
+    _teacherArchiveSubscription = FirebaseFirestore.instance
         .collection('schools')
         .doc(schoolCode)
         .collection('teacher_archive')
@@ -12954,12 +16264,16 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
 
   final Set<String> _manualNotesFilledTeachers = {};
 
-  bool _isSubjectNotesEnteredForClass(String className, String subject) {
+  bool _isSubjectNotesEnteredForClass(String className, String subject, {int examFilter = 0}) {
     if (globalNotesRows.isEmpty) return false;
     String cleanClass = className.trim().toLowerCase();
-    int notesCount = 0; // عداد للتأكد من أن المسك حقيقي
+    int notesCount = 0;
 
     for (var n in globalNotesRows) {
+      if (examFilter != 0) {
+        final int nExam = int.tryParse('${n['exam_number'] ?? 1}') ?? 1;
+        if (nExam != examFilter) continue;
+      }
       String noteClass = (n['class'] ?? '').toString().trim().toLowerCase();
 
       if (noteClass.isEmpty) {
@@ -12978,7 +16292,6 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
 
       if (classMatch && _areSubjectsMatching(subject, noteSubj)) {
         notesCount++;
-        // يكفي وجود نقطتين لاعتبار المادة ممسوكة (لتفادي الأخطاء الفردية كوجود نقطة واحدة فقط)
         if (notesCount >= 2) return true;
       }
     }
@@ -13078,7 +16391,9 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _teachersDocSubscription?.cancel();
+    _teacherArchiveSubscription?.cancel();
     _searchController.dispose();
     _bulkCustomMessageController.dispose();
     super.dispose();
@@ -13257,6 +16572,42 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
     );
   }
 
+  String _resolveTeacherCodeByName(String teacherName) {
+    final normTarget = _normTeacherName(teacherName);
+    for (final t in _allTeachersData) {
+      if (t is Map) {
+        final cand = _normTeacherName((t['name'] ?? '').toString());
+        if (cand == normTarget || cand.contains(normTarget) || normTarget.contains(cand)) {
+          return (t['code'] ?? '').toString();
+        }
+      }
+    }
+    return '';
+  }
+
+  String _resolveTeacherPhoneByName(String teacherName) {
+    final normTarget = _normTeacherName(teacherName);
+    for (final t in _allTeachersData) {
+      if (t is Map) {
+        final cand = _normTeacherName((t['name'] ?? '').toString());
+        if (cand == normTarget || cand.contains(normTarget) || normTarget.contains(cand)) {
+          final ph = (t['phone'] ?? t['رقم الهاتف'] ?? '').toString().trim();
+          if (ph.isNotEmpty && ph != 'غير متوفر' && ph != 'null') return ph;
+        }
+      }
+    }
+    for (final p in globalProfsRows) {
+      if (p is Map) {
+        final cand = _normTeacherName((p['اسم الاستاذ'] ?? p['اسم الأستاذ'] ?? p['name'] ?? '').toString());
+        if (cand == normTarget || cand.contains(normTarget) || normTarget.contains(cand)) {
+          final ph = (p['رقم الهاتف'] ?? p['phone'] ?? '').toString().trim();
+          if (ph.isNotEmpty && ph != 'غير متوفر' && ph != 'null') return ph;
+        }
+      }
+    }
+    return 'غير متوفر';
+  }
+
   void _showNotesRemindersDialog(BuildContext context) {
     Set<String> classSet = {};
 
@@ -13275,7 +16626,6 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
 
     List<String> sortedClasses = classSet.toList()..sort();
 
-    // تجميع الأقسام حسَب المستوى الرئيسي
     Map<String, List<String>> groupedClasses = {
       'الجذع المشترك': [],
       'الأولى باك': [],
@@ -13298,183 +16648,320 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
 
     groupedClasses.removeWhere((key, value) => value.isEmpty);
     List<String> tabTitles = groupedClasses.keys.toList();
+    int selectedExamFilter = 0; // 0 = الكل، 1 = الفرض 1، 2 = الفرض 2
 
     showDialog(
       context: context,
-      builder: (ctx) => DefaultTabController(
-        length: tabTitles.length,
-        child: Directionality(
-          textDirection: TextDirection.rtl,
-          child: AlertDialog(
-            backgroundColor: const Color(0xFF111827),
-            contentPadding: EdgeInsets.zero,
-            titlePadding: const EdgeInsets.all(16),
-            title: const Row(
-              children: [
-                Icon(Icons.assessment, color: Color(0xFFFDE047), size: 22),
-                SizedBox(width: 8),
-                Text('متابعة مسك نقط الفروض (حسب المستويات)', style: TextStyle(color: Color(0xFFFDE047), fontSize: 15, fontWeight: FontWeight.bold)),
-              ],
-            ),
-            content: SizedBox(
-              width: 500,
-              height: 550,
-              child: tabTitles.isEmpty
-                  ? const Center(child: Text('⚠️ لم يتم استيراد أي أقسام بعد', style: TextStyle(color: Colors.grey)))
-                  : Column(
+      builder: (ctx) => StatefulBuilder(
+        builder: (dCtx, setDState) => DefaultTabController(
+          length: tabTitles.isEmpty ? 1 : tabTitles.length,
+          child: Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              backgroundColor: const Color(0xFF111827),
+              contentPadding: EdgeInsets.zero,
+              titlePadding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
+              title: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  TabBar(
-                    isScrollable: true,
-                    indicatorColor: const Color(0xFFFDE047),
-                    labelColor: const Color(0xFFFDE047),
-                    unselectedLabelColor: Colors.grey,
-                    tabs: tabTitles.map((title) => Tab(text: title)).toList(),
+                  const Row(
+                    children: [
+                      Icon(Icons.assessment, color: Color(0xFFFDE047), size: 22),
+                      SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'متابعة مسك نقط الفروض (حسب المستويات)',
+                          style: TextStyle(color: Color(0xFFFDE047), fontSize: 15, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ],
                   ),
-                  Expanded(
-                    child: TabBarView(
-                      children: tabTitles.map((title) {
-                        List<String> levelClasses = groupedClasses[title]!;
-                        return ListView.builder(
-                          padding: const EdgeInsets.all(12),
-                          itemCount: levelClasses.length,
-                          itemBuilder: (c, idx) {
-                            String className = levelClasses[idx];
-                            Map<String, String> subjectTeacherMap = {};
-
-                            if (globalTimetableRows.isNotEmpty) {
-                              for (var r in globalTimetableRows) {
-                                String rClass = (r['class'] ?? r['Students Sets'] ?? '').toString().trim();
-                                if (rClass == className) {
-                                  String subj = (r['subject'] ?? r['Subject'] ?? '').toString().trim();
-                                  String teacherName = (r['teacher'] ?? r['Teachers'] ?? 'غير محدد').toString().trim();
-                                  if (subj.isNotEmpty) {
-                                    bool alreadyExists = false;
-                                    for (var existingSubj in subjectTeacherMap.keys) {
-                                      if (_areSubjectsMatching(existingSubj, subj)) {
-                                        alreadyExists = true;
-                                        break;
-                                      }
-                                    }
-                                    if (!alreadyExists) {
-                                      subjectTeacherMap[subj] = teacherName;
-                                    }
-                                  }
-                                }
-                              }
-                            }
-
-                            int enteredCount = 0;
-                            subjectTeacherMap.forEach((subj, teacher) {
-                              if (_isSubjectNotesEnteredForClass(className, subj)) {
-                                enteredCount++;
-                              }
-                            });
-
-                            return Card(
-                              color: const Color(0xFF1F2937),
-                              margin: const EdgeInsets.symmetric(vertical: 6),
-                              child: ExpansionTile(
-                                collapsedIconColor: const Color(0xFF38BDF8),
-                                iconColor: const Color(0xFFFDE047),
-                                title: Row(
-                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    Text('🏫 $className', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
-                                    Text(
-                                      '$enteredCount من ${subjectTeacherMap.length} مادة',
-                                      style: const TextStyle(color: Colors.grey, fontSize: 11, fontWeight: FontWeight.bold),
-                                    ),
-                                  ],
-                                ),
-                                children: subjectTeacherMap.isEmpty
-                                    ? [const Padding(padding: EdgeInsets.all(8.0), child: Text('لا توجد مواد مسجلة لهذا القسم في استعمال الزمن', style: TextStyle(color: Colors.grey, fontSize: 11)))]
-                                    : subjectTeacherMap.entries.map((entry) {
-                                  String subj = entry.key;
-                                  String teacherName = entry.value;
-                                  bool isFilled = _isSubjectNotesEnteredForClass(className, subj);
-
-                                  // 🟢 التحقق إذا كانت المادة معنية لإضافة النجمة
-                                  bool isConcerned = _isSubjectConcerned(className, subj);
-                                  String star = isConcerned ? ' ⭐' : '';
-
-                                  String teacherPhone = 'غير متوفر';
-                                  if (teacherName != 'غير محدد') {
-                                    var prof = globalProfsRows.firstWhere(
-                                          (p) => (p['اسم الاستاذ'] ?? p['اسم الأستاذ'] ?? p['name'] ?? '').toString().trim() == teacherName,
-                                      orElse: () => {},
-                                    );
-                                    if (prof.isNotEmpty) {
-                                      teacherPhone = (prof['رقم الهاتف'] ?? prof['phone'] ?? 'غير متوفر').toString();
-                                    }
-                                  }
-
-                                  return Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                                    margin: const EdgeInsets.only(bottom: 6),
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFF374151), // 🟢 تمت إزالة الألوان البرتقالية والخضراء
-                                      borderRadius: BorderRadius.circular(6),
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        Expanded(
-                                          child: Text(
-                                            '$subj$star: $teacherName',
-                                            style: const TextStyle(
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.w600,
-                                              color: Colors.white,
-                                            ),
-                                          ),
-                                        ),
-                                        Text(
-                                          isFilled ? '🟢 تم المسك' : '🔴 لم يتم المسك',
-                                          style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
-                                        ),
-                                        if (!isFilled) ...[
-                                          const SizedBox(width: 6),
-                                          ElevatedButton.icon(
-                                            onPressed: teacherPhone == 'غير متوفر'
-                                                ? null
-                                                : () => _showTeacherReminderOptions(context, teacherPhone, teacherName, className, subj),
-                                            icon: const Icon(Icons.notifications_active, color: Colors.white, size: 12),
-                                            label: const Text('تذكير', style: TextStyle(color: Colors.white, fontSize: 10)),
-                                            style: ElevatedButton.styleFrom(
-                                              backgroundColor: const Color(0xFFD97706),
-                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                                              minimumSize: const Size(0, 26),
-                                            ),
-                                          ),
-                                        ],
-                                      ],
-                                    ),
-                                  );
-                                }).toList(),
-                              ),
-                            );
-                          },
-                        );
-                      }).toList(),
-                    ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      ChoiceChip(
+                        label: const Text('الكل', style: TextStyle(fontSize: 11)),
+                        selected: selectedExamFilter == 0,
+                        selectedColor: const Color(0xFFFDE047),
+                        backgroundColor: const Color(0xFF1F2937),
+                        labelStyle: TextStyle(color: selectedExamFilter == 0 ? Colors.black : Colors.white, fontWeight: FontWeight.bold),
+                        onSelected: (_) => setDState(() => selectedExamFilter = 0),
+                      ),
+                      ChoiceChip(
+                        label: const Text('الفرض 1', style: TextStyle(fontSize: 11)),
+                        selected: selectedExamFilter == 1,
+                        selectedColor: const Color(0xFF38BDF8),
+                        backgroundColor: const Color(0xFF1F2937),
+                        labelStyle: TextStyle(color: selectedExamFilter == 1 ? Colors.black : Colors.white, fontWeight: FontWeight.bold),
+                        onSelected: (_) => setDState(() => selectedExamFilter = 1),
+                      ),
+                      ChoiceChip(
+                        label: const Text('الفرض 2', style: TextStyle(fontSize: 11)),
+                        selected: selectedExamFilter == 2,
+                        selectedColor: const Color(0xFF34D399),
+                        backgroundColor: const Color(0xFF1F2937),
+                        labelStyle: TextStyle(color: selectedExamFilter == 2 ? Colors.black : Colors.white, fontWeight: FontWeight.bold),
+                        onSelected: (_) => setDState(() => selectedExamFilter = 2),
+                      ),
+                    ],
                   ),
                 ],
               ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('إغلاق', style: TextStyle(color: Colors.grey)),
+              content: SizedBox(
+                width: 520,
+                height: 530,
+                child: tabTitles.isEmpty
+                    ? const Center(child: Text('⚠️ لم يتم استيراد أي أقسام بعد', style: TextStyle(color: Colors.grey)))
+                    : Column(
+                  children: [
+                    TabBar(
+                      isScrollable: true,
+                      indicatorColor: const Color(0xFFFDE047),
+                      labelColor: const Color(0xFFFDE047),
+                      unselectedLabelColor: Colors.grey,
+                      tabs: tabTitles.map((title) => Tab(text: title)).toList(),
+                    ),
+                    Expanded(
+                      child: TabBarView(
+                        children: tabTitles.map((title) {
+                          List<String> levelClasses = groupedClasses[title]!;
+                          final Set<String> missingPhonesInLevel = {};
+
+                          for (final cls in levelClasses) {
+                            for (var r in globalTimetableRows) {
+                              if ((r['class'] ?? r['Students Sets'] ?? '').toString().trim() == cls) {
+                                String subj = (r['subject'] ?? r['Subject'] ?? '').toString().trim();
+                                String tName = (r['teacher'] ?? r['Teachers'] ?? '').toString().trim();
+                                if (subj.isNotEmpty && tName.isNotEmpty && !_isSubjectNotesEnteredForClass(cls, subj, examFilter: selectedExamFilter)) {
+                                  final ph = _resolveTeacherPhoneByName(tName);
+                                  if (ph != 'غير متوفر') missingPhonesInLevel.add(ph);
+                                }
+                              }
+                            }
+                          }
+
+                          return Column(
+                            children: [
+                              if (missingPhonesInLevel.isNotEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                                  child: Row(
+                                    children: [
+                                      Expanded(
+                                        child: ElevatedButton.icon(
+                                          style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFD97706)),
+                                          icon: const Icon(Icons.notifications_active, size: 15, color: Colors.white),
+                                          label: Text('تذكير جماعي للمتأخرين (${missingPhonesInLevel.length})', style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.bold)),
+                                          onPressed: () {
+                                            final examLabel = selectedExamFilter == 0 ? 'المراقبة المستمرة' : (selectedExamFilter == 1 ? 'الفرض الأول' : 'الفرض الثاني');
+                                            final msg = 'السلام عليكم الأستاذ(ة) المحترم(ة)، نذكركم بضرورة مسك نقط $examLabel في منظومة مسار لقسمكم بمستوى ($title). شكراً لتعاونكم.';
+                                            _showBulkNotesReminderChoiceDialog(context, missingPhonesInLevel.toList(), msg);
+                                          },
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              Expanded(
+                                child: ListView.builder(
+                                  padding: const EdgeInsets.all(12),
+                                  itemCount: levelClasses.length,
+                                  itemBuilder: (c, idx) {
+                                    String className = levelClasses[idx];
+                                    Map<String, String> subjectTeacherMap = {};
+
+                                    if (globalTimetableRows.isNotEmpty) {
+                                      for (var r in globalTimetableRows) {
+                                        String rClass = (r['class'] ?? r['Students Sets'] ?? '').toString().trim();
+                                        if (rClass == className) {
+                                          String subj = (r['subject'] ?? r['Subject'] ?? '').toString().trim();
+                                          String teacherName = (r['teacher'] ?? r['Teachers'] ?? 'غير محدد').toString().trim();
+                                          if (subj.isNotEmpty) {
+                                            bool alreadyExists = false;
+                                            for (var existingSubj in subjectTeacherMap.keys) {
+                                              if (_areSubjectsMatching(existingSubj, subj)) {
+                                                alreadyExists = true;
+                                                break;
+                                              }
+                                            }
+                                            if (!alreadyExists) {
+                                              subjectTeacherMap[subj] = teacherName;
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+
+                                    int enteredCount = 0;
+                                    subjectTeacherMap.forEach((subj, teacher) {
+                                      if (_isSubjectNotesEnteredForClass(className, subj, examFilter: selectedExamFilter)) {
+                                        enteredCount++;
+                                      }
+                                    });
+
+                                    return Card(
+                                      color: const Color(0xFF1F2937),
+                                      margin: const EdgeInsets.symmetric(vertical: 6),
+                                      child: ExpansionTile(
+                                        collapsedIconColor: const Color(0xFF38BDF8),
+                                        iconColor: const Color(0xFFFDE047),
+                                        title: Row(
+                                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                          children: [
+                                            Text('🏫 $className', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
+                                            Text(
+                                              '$enteredCount من ${subjectTeacherMap.length} مادة',
+                                              style: TextStyle(
+                                                color: enteredCount == subjectTeacherMap.length && subjectTeacherMap.isNotEmpty
+                                                    ? const Color(0xFF34D399)
+                                                    : Colors.grey,
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.bold,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        children: subjectTeacherMap.isEmpty
+                                            ? [const Padding(padding: EdgeInsets.all(8.0), child: Text('لا توجد مواد مسجلة لهذا القسم في استعمال الزمن', style: TextStyle(color: Colors.grey, fontSize: 11)))]
+                                            : subjectTeacherMap.entries.map((entry) {
+                                          String subj = entry.key;
+                                          String teacherName = entry.value;
+                                          bool isFilled = _isSubjectNotesEnteredForClass(className, subj, examFilter: selectedExamFilter);
+                                          bool isConcerned = _isSubjectConcerned(className, subj);
+                                          String star = isConcerned ? ' ⭐' : '';
+                                          String teacherPhone = teacherName != 'غير محدد'
+                                              ? _resolveTeacherPhoneByName(teacherName)
+                                              : 'غير متوفر';
+                                          String teacherCode = _resolveTeacherCodeByName(teacherName);
+
+                                          return Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                            margin: const EdgeInsets.only(bottom: 6),
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xFF374151),
+                                              borderRadius: BorderRadius.circular(6),
+                                            ),
+                                            child: Row(
+                                              children: [
+                                                Expanded(
+                                                  child: Text(
+                                                    '$subj$star: $teacherName',
+                                                    style: const TextStyle(
+                                                      fontSize: 11,
+                                                      fontWeight: FontWeight.w600,
+                                                      color: Colors.white,
+                                                    ),
+                                                  ),
+                                                ),
+                                                Text(
+                                                  isFilled ? '🟢 تم المسك' : '🔴 لم يتم المسك',
+                                                  style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+                                                ),
+                                                if (!isFilled) ...[
+                                                  const SizedBox(width: 6),
+                                                  ElevatedButton.icon(
+                                                    onPressed: teacherPhone == 'غير متوفر'
+                                                        ? null
+                                                        : () => _showTeacherReminderOptions(
+                                                      context,
+                                                      teacherPhone,
+                                                      teacherName,
+                                                      className,
+                                                      subj,
+                                                      teacherCode: teacherCode,
+                                                      examFilter: selectedExamFilter,
+                                                    ),
+                                                    icon: const Icon(Icons.notifications_active, color: Colors.white, size: 12),
+                                                    label: const Text('تذكير', style: TextStyle(color: Colors.white, fontSize: 10)),
+                                                    style: ElevatedButton.styleFrom(
+                                                      backgroundColor: const Color(0xFFD97706),
+                                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                                      minimumSize: const Size(0, 26),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                          );
+                                        }).toList(),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ],
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ],
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('إغلاق', style: TextStyle(color: Colors.grey)),
+                ),
+              ],
+            ),
           ),
         ),
       ),
     );
   }
 
-  // 🟢 دالة عرض خيارات التذكير لمادة محددة وأستاذ محدد
-  void _showTeacherReminderOptions(BuildContext context, String phone, String teacherName, String className, String subject) {
-    String msg = 'السلام عليكم الأستاذ(ة) المحترم(ة) $teacherName، نذكركم بضرورة مسك نقط المراقبة المستمرة لمادة ($subject) بقسم ($className) في منظومة مسار. شكراً لتعاونكم.';
+  void _showBulkNotesReminderChoiceDialog(BuildContext context, List<String> phones, String msg) {
+    showDialog(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          backgroundColor: const Color(0xFF1F2937),
+          title: Text('📢 تذكير جماعي (${phones.length} أستاذ)', style: const TextStyle(color: Color(0xFFFDE047), fontSize: 14)),
+          content: Text(msg, style: const TextStyle(color: Colors.white70, fontSize: 12)),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء', style: TextStyle(color: Colors.grey))),
+            ElevatedButton.icon(
+              onPressed: () {
+                Navigator.pop(ctx);
+                _sendBulkTeacherSmsWithArchive(phones, msg, category: 'ملف متابعة مسك نقط الفروض');
+              },
+              icon: const Icon(Icons.sms, size: 14, color: Colors.white),
+              label: const Text('SMS جماعي', style: TextStyle(color: Colors.white)),
+              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0284C7)),
+            ),
+            ElevatedButton.icon(
+              onPressed: () {
+                Navigator.pop(ctx);
+                _startBatchTeacherWhatsAppSendingWithCustomMessage(
+                  phones,
+                  msg,
+                  category: 'ملف متابعة مسك نقط الفروض',
+                );
+              },
+              icon: const Icon(Icons.chat, size: 14, color: Colors.white),
+              label: const Text('واتساب تتابعي', style: TextStyle(color: Colors.white)),
+              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF25D366)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showTeacherReminderOptions(
+      BuildContext context,
+      String phone,
+      String teacherName,
+      String className,
+      String subject, {
+        String teacherCode = '',
+        int examFilter = 0,
+      }) {
+    final String examTxt = examFilter == 1 ? ' (الفرض الأول)' : (examFilter == 2 ? ' (الفرض الثاني)' : '');
+    String msg = 'السلام عليكم الأستاذ(ة) المحترم(ة) $teacherName، نذكركم بضرورة مسك نقط المراقبة المستمرة$examTxt لمادة ($subject) بقسم ($className) في منظومة مسار. شكراً لتعاونكم.';
 
     showDialog(
       context: context,
@@ -13488,7 +16975,7 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
             ElevatedButton.icon(
               onPressed: () {
                 Navigator.pop(ctx);
-                _sendSmsMessage(phone, msg, category: 'ملف متابعة مسك نقط الفروض');
+                _sendSmsMessage(phone, msg, code: teacherCode, category: 'ملف متابعة مسك نقط الفروض');
               },
               icon: const Icon(Icons.sms, size: 14, color: Colors.white),
               label: const Text('SMS', style: TextStyle(color: Colors.white)),
@@ -13497,7 +16984,7 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
             ElevatedButton.icon(
               onPressed: () {
                 Navigator.pop(ctx);
-                _sendTeacherWhatsApp(phone, teacherName, '', 'ملف متابعة مسك نقط الفروض', msg);
+                _sendTeacherWhatsApp(phone, teacherName, teacherCode, 'ملف متابعة مسك نقط الفروض', msg);
               },
               icon: const Icon(Icons.chat, size: 14, color: Colors.white),
               label: const Text('واتساب', style: TextStyle(color: Colors.white)),
@@ -14432,6 +17919,73 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
   }
 
 
+  Future<void> _launchTeacherSmsOrCopyFallback(
+      String pathOrPhones,
+      String body, {
+        String? errorText,
+      }) async {
+    final Uri smsUri = Uri.parse('sms:$pathOrPhones?body=${Uri.encodeComponent(body)}');
+    try {
+      final bool launched = await launchUrl(smsUri, mode: LaunchMode.externalApplication);
+      if (launched) return;
+    } catch (_) {}
+    if (!kIsWeb && Platform.isWindows) {
+      await Clipboard.setData(ClipboardData(text: 'الأرقام: $pathOrPhones\n\n$body'));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('📋 لا يوجد تطبيق SMS افتراضي على الحاسوب — تم نسخ الأرقام ونص الرسالة للحافظة!'),
+            backgroundColor: Colors.orange,
+          ),
+        );
+      }
+      return;
+    }
+    await _launchTeacherExternalFast(smsUri, errorText: errorText ?? '❌ تعذر فتح تطبيق الرسائل النصية');
+  }
+
+  void _showTeacherWhatsAppConfirmationDialog(String teacherCode) {
+    if (!mounted) return;
+    showDialog(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          backgroundColor: const Color(0xFF1F2937),
+          title: const Text('💬 تأكيد إرسال واتساب للأستاذ(ة)', style: TextStyle(color: Color(0xFFFDE047), fontSize: 15)),
+          content: const Text('هل تم إرسال الرسالة بنجاح عبر واتساب؟', style: TextStyle(color: Colors.white, fontSize: 13)),
+          actions: [
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF15803D)),
+              icon: const Icon(Icons.check, size: 14, color: Colors.white),
+              label: const Text('نعم، تم الإرسال ✅', style: TextStyle(color: Colors.white, fontSize: 11.5)),
+              onPressed: () => Navigator.pop(ctx),
+            ),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFDC2626)),
+              icon: const Icon(Icons.close, size: 14, color: Colors.white),
+              label: const Text('إلغاء من السجل ❌', style: TextStyle(color: Colors.white, fontSize: 11.5)),
+              onPressed: () {
+                final log = _teacherLogs[teacherCode];
+                if (log is Map) {
+                  final hist = List<dynamic>.from(log['history'] ?? []);
+                  if (hist.isNotEmpty) {
+                    hist.removeLast();
+                    log['history'] = hist;
+                    log['notifications_count'] = hist.length;
+                  }
+                }
+                if (mounted) setState(() {});
+                unawaited(_syncTeacherLogsToCloudAndMemory());
+                Navigator.pop(ctx);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> _sendTeacherWhatsApp(String phone, String name, String code, String category, String messageContent) async {
     if (phone.trim().isEmpty || phone.contains('غير متوفر')) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('⚠️ رقم الهاتف غير متوفر لهذا الأستاذ')));
@@ -14440,16 +17994,17 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
     String cleanPhone = _cleanTeacherPhoneForWhatsApp(phone);
     if (cleanPhone.isEmpty) return;
 
+    final String resolved = code.isNotEmpty ? code : _resolveTeacherCodeByName(name);
+    if (resolved.isNotEmpty) _pendingWhatsAppTeacherCode = resolved;
+
     String encodedMessage = Uri.encodeComponent(messageContent);
     final Uri whatsappUri = Uri.parse('https://wa.me/$cleanPhone?text=$encodedMessage');
     final Uri whatsappAppUri = Uri.parse('whatsapp://send?phone=$cleanPhone&text=$encodedMessage');
 
-    // فتح واتساب فوراً بدون انتظار السحابة
     await _launchTeacherExternalFast(whatsappUri, fallbackUri: whatsappAppUri, errorText: '❌ تعذر فتح تطبيق واتساب');
 
-    // الحفظ في الأرشيف والسحابة في الخلفية
     unawaited(_recordTeacherNotificationInArchive(
-      teacherCode: code,
+      teacherCode: resolved,
       phone: phone,
       messageContent: messageContent,
       category: category,
@@ -14470,15 +18025,12 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
     String cleanPhone = _cleanTeacherPhoneForCallOrSms(phone);
     if (cleanPhone.isEmpty) return;
 
-    // فتح تطبيق الرسائل فوراً بصيغة Uri القياسية
-    final Uri smsUri = Uri(
-      scheme: 'sms',
-      path: cleanPhone,
-      queryParameters: <String, String>{'body': messageContent},
+    await _launchTeacherSmsOrCopyFallback(
+      cleanPhone,
+      messageContent,
+      errorText: '❌ تعذر فتح تطبيق الرسائل النصية',
     );
-    await _launchTeacherExternalFast(smsUri, errorText: '❌ تعذر فتح تطبيق الرسائل النصية');
 
-    // الحفظ في الأرشيف والسحابة في الخلفية
     unawaited(_recordTeacherNotificationInArchive(
       teacherCode: code,
       phone: phone,
@@ -15010,36 +18562,84 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
   }
 
   Map<String, dynamic> _mergeTeacherLogs(Map<String, dynamic> localLogs, Map<String, dynamic> cloudLogs) {
-    Map<String, dynamic> merged = Map<String, dynamic>.from(cloudLogs);
-    localLogs.forEach((code, rawLocal) {
-      if (!merged.containsKey(code)) {
-        merged[code] = Map<String, dynamic>.from(rawLocal as Map);
-      } else {
-        Map<String, dynamic> cLog = Map<String, dynamic>.from(merged[code] as Map);
-        Map<String, dynamic> lLog = Map<String, dynamic>.from(rawLocal as Map);
-        List<dynamic> cHist = List<dynamic>.from(cLog['history'] ?? []);
-        List<dynamic> lHist = List<dynamic>.from(lLog['history'] ?? []);
-        for (var item in lHist) {
-          int idx = cHist.indexWhere((c) => c['date'] == item['date'] && c['details'] == item['details']);
+    Map<String, dynamic> merged = {};
+
+    void ingest(Map<String, dynamic> source) {
+      source.forEach((code, rawEntry) {
+        if (rawEntry is! Map) return;
+        final entry = Map<String, dynamic>.from(rawEntry);
+        final rawHist = List<dynamic>.from(entry['history'] ?? []);
+
+        if (!merged.containsKey(code)) {
+          final cleanHist = <dynamic>[];
+          final seen = <String>{};
+          for (final rh in rawHist) {
+            if (rh is! Map) continue;
+            final h = Map<String, dynamic>.from(rh);
+            final dt = (h['date'] ?? '').toString().trim();
+            if (dt == 'سجل مسترجع') continue;
+            final details = (h['details'] ?? '').toString().trim();
+            final cat = (h['category'] ?? '').toString().trim();
+            final dayOnly = dt.length >= 10 ? dt.substring(0, 10) : dt;
+            final dedupKey = '$dayOnly|$details|$cat';
+            if (seen.add(dedupKey)) cleanHist.add(h);
+          }
+          entry['history'] = cleanHist;
+          entry['notifications_count'] = cleanHist.length;
+          merged[code] = entry;
+          return;
+        }
+
+        final existing = Map<String, dynamic>.from(merged[code] as Map);
+        final eHist = List<dynamic>.from(existing['history'] ?? []);
+        for (final rh in rawHist) {
+          if (rh is! Map) continue;
+          final h = Map<String, dynamic>.from(rh);
+          final dt = (h['date'] ?? '').toString().trim();
+          if (dt == 'سجل مسترجع') continue;
+          final dayOnly = dt.length >= 10 ? dt.substring(0, 10) : dt;
+          final details = (h['details'] ?? '').toString().trim();
+          final idx = eHist.indexWhere((c) {
+            if (c is! Map) return false;
+            final cdt = (c['date'] ?? '').toString().trim();
+            final cDay = cdt.length >= 10 ? cdt.substring(0, 10) : cdt;
+            return cDay == dayOnly && (c['details'] ?? '').toString().trim() == details;
+          });
           if (idx == -1) {
-            cHist.add(item);
-          } else if ((cHist[idx]['reply_details'] ?? '').toString().isEmpty && (item['reply_details'] ?? '').toString().isNotEmpty) {
-            cHist[idx]['reply_details'] = item['reply_details'];
+            eHist.add(h);
+          } else {
+            final cur = Map<String, dynamic>.from(eHist[idx] as Map);
+            if ((cur['reply_details'] ?? '').toString().isEmpty && (h['reply_details'] ?? '').toString().isNotEmpty) {
+              cur['reply_details'] = h['reply_details'];
+            }
+            if ((cur['sent_at'] ?? '').toString().isEmpty && (h['sent_at'] ?? '').toString().isNotEmpty) {
+              cur['sent_at'] = h['sent_at'];
+            }
+            eHist[idx] = cur;
           }
         }
-        cLog['history'] = cHist;
-        cLog['notifications_count'] = [cLog['notifications_count'] ?? 0, lLog['notifications_count'] ?? 0, cHist.length].reduce((a, b) => (a as int) > (b as int) ? a : b);
-        String firstAuth = (cLog['first_author'] ?? lLog['first_author'] ?? cLog['author'] ?? lLog['author'] ?? '').toString().trim();
+
+        existing['history'] = eHist;
+        existing['notifications_count'] = eHist.length;
+        final eCalls = (existing['calls_count'] as num?)?.toInt() ?? 0;
+        final nCalls = (entry['calls_count'] as num?)?.toInt() ?? 0;
+        existing['calls_count'] = eCalls > nCalls ? eCalls : nCalls;
+        if (existing['responded'] != 'نعم' && entry['responded'] == 'نعم') existing['responded'] = 'نعم';
+        if (existing['followed_up'] != 'نعم' && entry['followed_up'] == 'نعم') existing['followed_up'] = 'نعم';
+        String firstAuth = (existing['first_author'] ?? entry['first_author'] ?? existing['author'] ?? entry['author'] ?? '').toString().trim();
         if (firstAuth.isNotEmpty) {
-          cLog['first_author'] = firstAuth;
-          cLog['author'] = firstAuth;
+          existing['first_author'] = firstAuth;
+          existing['author'] = firstAuth;
         }
-        if ((cLog['reply_details'] ?? '').toString().isEmpty && (lLog['reply_details'] ?? '').toString().isNotEmpty) {
-          cLog['reply_details'] = lLog['reply_details'];
+        if ((existing['reply_details'] ?? '').toString().isEmpty && (entry['reply_details'] ?? '').toString().isNotEmpty) {
+          existing['reply_details'] = entry['reply_details'];
         }
-        merged[code] = cLog;
-      }
-    });
+        merged[code] = existing;
+      });
+    }
+
+    ingest(cloudLogs);
+    ingest(localLogs);
     return merged;
   }
 
@@ -15123,35 +18723,28 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
       }
     } catch (_) {}
 
-    // 4. تعويض أي سجل ناقص في اللائحة التفصيلية حتى تظهر 100% من الإشعارات المرسلة
+    // 4. تنظيف وإزالة التكرار وأي سجلات مسترجعة وهمية قديمة من السجل التفصيلي
     final List<dynamic> codesList = combined.keys.toList();
     for (var rawCode in codesList) {
       String code = rawCode.toString();
       var log = Map<String, dynamic>.from(combined[code] as Map);
       List<dynamic> hist = List<dynamic>.from(log['history'] ?? []);
-      int notifsCount = (log['notifications_count'] ?? 0) as int;
-      if (hist.length < notifsCount) {
-        int missing = notifsCount - hist.length;
-        String fallbackDetails = (log['last_notification'] ?? '').toString().trim();
-        if (fallbackDetails.isEmpty || fallbackDetails == 'لم يتم تسجيل إشعار بعد') {
-          fallbackDetails = 'إشعار إداري مرسل للأستاذ(ة)';
-        }
-        String fallbackCat = (log['archive_category'] ?? 'رسائل حرة وإشعارات عامة').toString();
-        String fallbackAuth = (log['first_author'] ?? log['author'] ?? 'الإدارة').toString();
-        for (int k = 0; k < missing; k++) {
-          Map<String, dynamic> item = {
-            'date': 'سجل مسترجع',
-            'category': fallbackCat,
-            'details': fallbackDetails,
-            'communication_type': log['communication_type'] ?? 'إشعار',
-            'author': fallbackAuth,
-            'reply_details': '',
-          };
-          hist.add(item);
-        }
-        log['history'] = hist;
-        combined[code] = log;
+      final seenKeys = <String>{};
+      final deduped = <dynamic>[];
+      for (final rawItem in hist) {
+        if (rawItem is! Map) continue;
+        final item = Map<String, dynamic>.from(rawItem);
+        final dt = (item['date'] ?? '').toString().trim();
+        if (dt == 'سجل مسترجع') continue;
+        final details = (item['details'] ?? '').toString().trim();
+        final auth = (item['author'] ?? '').toString().trim();
+        final dayOnly = dt.length >= 10 ? dt.substring(0, 10) : dt;
+        final key = '$dayOnly|$details|$auth';
+        if (seenKeys.add(key)) deduped.add(item);
       }
+      log['history'] = deduped;
+      log['notifications_count'] = deduped.length;
+      combined[code] = log;
     }
 
     if (mounted) {
@@ -15211,13 +18804,13 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
     required String communicationType,
   }) async {
     String resolvedCode = (teacherCode ?? '').trim();
-    if (resolvedCode.isEmpty && phone != null && phone.isNotEmpty) {
-      var found = _findTeacherByPhone(phone);
-      if (found != null) {
-        resolvedCode = (found['code'] ?? '').toString().trim();
+    Map<String, dynamic>? foundTeacher;
+    if (phone != null && phone.isNotEmpty) {
+      foundTeacher = _findTeacherByPhone(phone);
+      if (resolvedCode.isEmpty && foundTeacher != null) {
+        resolvedCode = (foundTeacher['code'] ?? '').toString().trim();
       }
     }
-    // ضمان عدم ضياع أي إشعار حتى لو لم يكن الرقم مربوطاً مسبقاً
     if (resolvedCode.isEmpty && phone != null && phone.trim().isNotEmpty) {
       String digits = phone.replaceAll(RegExp(r'\D'), '');
       resolvedCode = digits.isNotEmpty ? 'PHONE_$digits' : 'GENERAL_TEACHER';
@@ -15225,13 +18818,17 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
     if (resolvedCode.isEmpty) resolvedCode = 'GENERAL_TEACHER';
 
     var log = _getTeacherArchiveLogRef(resolvedCode);
-    log['notifications_count'] = (log['notifications_count'] ?? 0) + 1;
-    log['communication_type'] = communicationType;
-    log['last_notification'] = messageContent;
-    log['archive_category'] = category;
+    final now = DateTime.now();
+    String currentDate = DateFormat('yyyy-MM-dd').format(now);
+    String currentStamp = DateFormat('yyyy-MM-dd HH:mm').format(now);
 
     List<dynamic> history = List<dynamic>.from(log['history'] ?? []);
-    String currentDate = DateFormat('yyyy-MM-dd').format(DateTime.now());
+    final bool isDup = history.any((h) =>
+    h is Map &&
+        (h['date'] ?? '').toString().startsWith(currentDate) &&
+        (h['details'] ?? '').toString().trim() == messageContent.trim() &&
+        (h['communication_type'] ?? '') == communicationType);
+
     final prefs = await SharedPreferences.getInstance();
     String schoolCode = (prefs.getString('school_code') ?? 'XYZ').trim();
     String activationName = await _resolveActivationName(prefs, schoolCode);
@@ -15241,16 +18838,24 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
         ? existingFirst
         : activationName;
 
-    Map<String, dynamic> entry = {
-      'date': currentDate,
-      'category': category,
-      'details': messageContent,
-      'communication_type': communicationType,
-      'author': firstAuthor,
-      'reply_details': '',
-    };
-    history.add(entry);
-    log['history'] = history;
+    if (!isDup) {
+      Map<String, dynamic> entry = {
+        'date': currentDate,
+        'sent_at': currentStamp,
+        'category': category,
+        'details': messageContent,
+        'communication_type': communicationType,
+        'author': firstAuthor,
+        'reply_details': '',
+      };
+      history.add(entry);
+      log['history'] = history;
+      log['notifications_count'] = history.length;
+    }
+
+    log['communication_type'] = communicationType;
+    log['last_notification'] = messageContent;
+    log['archive_category'] = category;
     log['first_author'] = firstAuthor;
     log['author'] = firstAuthor;
 
@@ -15258,10 +18863,29 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
     await _syncTeacherLogsToCloudAndMemory();
     try {
       await ScalableSchoolCloudService.saveSingleTeacherArchive(schoolCode, resolvedCode, log);
+      final tObj = foundTeacher ??
+          _allTeachersData.firstWhere(
+                (t) => t is Map && (t['code'] ?? '').toString() == resolvedCode,
+            orElse: () => <String, dynamic>{},
+          );
+      await ShardedArchiveService.logArchiveEntry(
+        portal: 'بوابة الأساتذة',
+        type: 'teacher_notification',
+        title: category,
+        message: messageContent,
+        recipientName: (tObj is Map ? (tObj['name'] ?? '') : '').toString(),
+        recipientPhone: phone ?? '',
+        className: (tObj is Map ? (tObj['classes'] ?? '') : '').toString(),
+        massarCode: resolvedCode,
+        channel: communicationType,
+        extra: {
+          'subject': (tObj is Map ? (tObj['subject'] ?? '') : '').toString(),
+          'author': firstAuthor,
+        },
+      );
     } catch (_) {}
     return null;
   }
-
 
   Future<void> _sendBulkTeacherSmsWithArchive(
       List<String> phones,
@@ -15279,13 +18903,12 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
     }
 
     if (cleanPhones.isEmpty) return;
-    String separator = Platform.isIOS ? ',' : ';';
-    final Uri smsUri = Uri(
-      scheme: 'sms',
-      path: cleanPhones.join(separator),
-      queryParameters: <String, String>{'body': messageContent},
+    String separator = (!kIsWeb && Platform.isIOS) ? ',' : ';';
+    await _launchTeacherSmsOrCopyFallback(
+      cleanPhones.join(separator),
+      messageContent,
+      errorText: '❌ تعذر فتح تطبيق الرسائل الجماعية',
     );
-    await _launchTeacherExternalFast(smsUri, errorText: '❌ تعذر فتح تطبيق الرسائل الجماعية');
 
     for (var p in phones) {
       if (p.trim().isNotEmpty && !p.contains('غير متوفر')) {
@@ -15302,19 +18925,37 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
 
 
 
+  String _normTeacherName(String s) {
+    return s
+        .replaceAll(RegExp(r'[أإآ]'), 'ا')
+        .replaceAll('ة', 'ه')
+        .replaceAll('ى', 'ي')
+        .replaceAll(RegExp(r'[\u064B-\u065F\u0670]'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim()
+        .toLowerCase();
+  }
+
   void _filterSearch(String query) {
     setState(() {
       _showingNoPhoneOnly = false;
       if (query.trim().isEmpty) {
         _searchResults = List.from(_allTeachersData);
       } else {
-        final String searchLower = query.trim().toLowerCase();
+        final String normQ = _normTeacherName(query);
+        final String digitsQ = query.replaceAll(RegExp(r'\D'), '');
         _searchResults = _allTeachersData.where((teacher) {
-          final String name = (teacher['name'] ?? '').toString().toLowerCase();
-          final String subject = (teacher['subject'] ?? '').toString().toLowerCase();
-          final String classes = (teacher['classes'] ?? teacher['Students Sets'] ?? '').toString().toLowerCase();
-          return name.contains(searchLower) || subject.contains(searchLower) || classes.contains(searchLower);
+          final String name = _normTeacherName((teacher['name'] ?? '').toString());
+          final String subject = _normTeacherName((teacher['subject'] ?? '').toString());
+          final String classes = _normTeacherName((teacher['classes'] ?? teacher['Students Sets'] ?? '').toString());
+          final String phoneDigits = (teacher['phone'] ?? teacher['رقم الهاتف'] ?? '').toString().replaceAll(RegExp(r'\D'), '');
+          final bool textMatch = name.contains(normQ) || subject.contains(normQ) || classes.contains(normQ);
+          final bool phoneMatch = digitsQ.length >= 4 && phoneDigits.contains(digitsQ);
+          return textMatch || phoneMatch;
         }).toList();
+        if (digitsQ.length >= 6 && _searchResults.length == 1) {
+          _selectedTeacherDetails = Map<String, dynamic>.from(_searchResults.first as Map);
+        }
       }
     });
   }
@@ -15460,11 +19101,11 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
                         if (isWhatsApp) {
                           _startBatchTeacherWhatsAppSendingWithCustomMessage(validPhones, msg);
                         } else {
-                          for (var p in validPhones) {
-                            {
-                              _sendSmsMessage(p, msg);
-                            }
-                          }
+                          _sendBulkTeacherSmsWithArchive(
+                            validPhones,
+                            msg,
+                            category: 'رسائل حرة وإشعارات عامة',
+                          );
                         }
                       });
                     },
@@ -15519,37 +19160,9 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
   }
 
 
-  Future<void> _makePhoneCallWithCounter(String phone, String code) async {
-    if (phone.trim().isEmpty || phone.contains('غير متوفر')) return;
-    final String cleanPhone = _cleanTeacherPhoneForCallOrSms(phone);
-    if (cleanPhone.isEmpty) return;
-
-    // 1. فتح تطبيق الاتصال فوراً بوضع externalApplication
-    final Uri launchUri = Uri(scheme: 'tel', path: cleanPhone);
-    await _launchTeacherExternalFast(launchUri, errorText: '❌ تعذر فتح تطبيق الاتصال');
-
-    // 2. تحديث العداد وحفظه في الخلفية
-    var log = _getTeacherArchiveLogRef(code);
-    log['calls_count'] = (log['calls_count'] ?? 0) + 1;
-    if (mounted) setState(() {});
-    unawaited(_syncTeacherLogsToCloudAndMemory());
-  }
 
 
-  void _showUserGuide(BuildContext context) {
-    showDialog(
-      context: context,
-      builder: (ctx) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: AlertDialog(
-          backgroundColor: const Color(0xFF1F2937),
-          title: const Text('دليل استخدام بوابة الأساتذة', style: TextStyle(color: Color(0xFF38BDF8))),
-          content: const Text('يمكنك التواصل المباشر مع الأساتذة عبر واتساب أو الاتصال، واستخراج تقارير التكليفات واستعمالات الزمن.', style: TextStyle(color: Colors.white, fontSize: 12)),
-          actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إغلاق'))],
-        ),
-      ),
-    );
-  }
+
   Future<void> _openLegacyTeacherImportDialog() async {
     final prefs = await SharedPreferences.getInstance();
     String schoolCode = (prefs.getString('school_code') ??
@@ -16229,7 +19842,302 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
     );
   }
 
+  Future<void> _showTeacherLeaveQuickDialog(String teacherName) async {
+    final prefs = await SharedPreferences.getInstance();
+    final schoolCode = (prefs.getString('school_code') ?? _currentSchoolCode).trim();
+    await TeacherLeaveService.load(schoolCode);
+    final startCtrl = TextEditingController(text: DateFormat('yyyy-MM-dd').format(DateTime.now()));
+    final endCtrl = TextEditingController(text: DateFormat('yyyy-MM-dd').format(DateTime.now().add(const Duration(days: 3))));
+    final reasonCtrl = TextEditingController(text: 'رخصة إدارية / مرضية');
+    if (!mounted) return;
 
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDState) {
+          final normKey = teacherName.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+          final leaves = TeacherLeaveService.leavesByTeacher[normKey] ?? [];
+          return Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              backgroundColor: const Color(0xFF1F2937),
+              title: Text('🏖️ رخص الأستاذ(ة): $teacherName', style: const TextStyle(color: Color(0xFFFDE047), fontSize: 15, fontWeight: FontWeight.bold)),
+              content: SizedBox(
+                width: 420,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextField(
+                      controller: startCtrl,
+                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                      decoration: const InputDecoration(labelText: 'تاريخ البداية (yyyy-MM-dd)', labelStyle: TextStyle(color: Colors.white70)),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: endCtrl,
+                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                      decoration: const InputDecoration(labelText: 'تاريخ النهاية (yyyy-MM-dd)', labelStyle: TextStyle(color: Colors.white70)),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: reasonCtrl,
+                      style: const TextStyle(color: Colors.white, fontSize: 13),
+                      decoration: const InputDecoration(labelText: 'سبب / نوع الرخصة', labelStyle: TextStyle(color: Colors.white70)),
+                    ),
+                    const SizedBox(height: 12),
+                    if (leaves.isNotEmpty) ...[
+                      const Align(
+                        alignment: Alignment.centerRight,
+                        child: Text('الرخص المسجلة:', style: TextStyle(color: Color(0xFFFDE047), fontSize: 12, fontWeight: FontWeight.bold)),
+                      ),
+                      const SizedBox(height: 6),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 160),
+                        child: ListView.builder(
+                          shrinkWrap: true,
+                          itemCount: leaves.length,
+                          itemBuilder: (_, i) {
+                            final item = leaves[i];
+                            return ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              title: Text('${item['start']} ← ${item['end']}', style: const TextStyle(color: Colors.white, fontSize: 12)),
+                              subtitle: Text(item['reason'] ?? '', style: const TextStyle(color: Colors.white70, fontSize: 11)),
+                              trailing: IconButton(
+                                icon: const Icon(Icons.delete_outline, color: Color(0xFFEF4444), size: 18),
+                                onPressed: () async {
+                                  await TeacherLeaveService.removeLeave(schoolCode: schoolCode, teacherName: teacherName, index: i);
+                                  setDState(() {});
+                                  if (mounted) setState(() {});
+                                },
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إغلاق', style: TextStyle(color: Colors.grey))),
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF15803D)),
+                  onPressed: () async {
+                    await TeacherLeaveService.addLeave(
+                      schoolCode: schoolCode,
+                      teacherName: teacherName,
+                      startDate: startCtrl.text.trim(),
+                      endDate: endCtrl.text.trim(),
+                      reason: reasonCtrl.text.trim(),
+                    );
+                    setDState(() {});
+                    if (mounted) setState(() {});
+                  },
+                  icon: const Icon(Icons.add, size: 16, color: Colors.white),
+                  label: const Text('تسجيل الرخصة', style: TextStyle(color: Colors.white)),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  void _showTeacherManualCounterDialog(String teacherCode) {
+    final log = _getTeacherArchiveLogRef(teacherCode);
+    final callCtrl = TextEditingController(text: '${log['calls_count'] ?? 0}');
+    final notifCtrl = TextEditingController(text: '${log['notifications_count'] ?? 0}');
+    showDialog(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          backgroundColor: const Color(0xFF1F2937),
+          title: const Text('⚙️ تعديل عدادات الأستاذ يدوياً', style: TextStyle(color: Color(0xFFFDE047), fontSize: 15)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: callCtrl,
+                keyboardType: TextInputType.number,
+                style: const TextStyle(color: Colors.white),
+                decoration: const InputDecoration(labelText: 'عدد المكالمات الصادرة 📞', isDense: true),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: notifCtrl,
+                keyboardType: TextInputType.number,
+                style: const TextStyle(color: Colors.white),
+                decoration: const InputDecoration(labelText: 'عدد الإشعارات المرسلة 💬', isDense: true),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء', style: TextStyle(color: Colors.grey))),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF15803D)),
+              onPressed: () {
+                log['calls_count'] = int.tryParse(callCtrl.text.trim()) ?? (log['calls_count'] ?? 0);
+                log['notifications_count'] = int.tryParse(notifCtrl.text.trim()) ?? (log['notifications_count'] ?? 0);
+                if (mounted) setState(() {});
+                unawaited(_syncTeacherLogsToCloudAndMemory());
+                Navigator.pop(ctx);
+              },
+              child: const Text('حفظ', style: TextStyle(color: Colors.white)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showTeacherCardDialog(Map<String, dynamic> teacher) {
+    final String tCode = (teacher['code'] ?? '').toString();
+    final String tName = (teacher['name'] ?? '').toString();
+    final String tSubject = (teacher['subject'] ?? 'غير محدد').toString();
+    final String tPhone = (teacher['phone'] ?? 'غير متوفر').toString();
+    final log = _getTeacherArchiveLogRef(tCode);
+    final List<dynamic> history = List<dynamic>.from(log['history'] ?? []);
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (dCtx, setDState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            backgroundColor: const Color(0xFF111827),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: const BorderSide(color: Color(0xFF374151)),
+            ),
+            title: Row(
+              children: [
+                const Icon(Icons.badge, color: Color(0xFF38BDF8), size: 28),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('البطاقة التربوية للأستاذ(ة): $tName', style: const TextStyle(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.bold)),
+                      Wrap(
+                        spacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text('$tSubject | هاتف: ', style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 11)),
+                          SmartPhoneText(
+                            phone: tPhone,
+                            copyLabel: 'رقم الأستاذ(ة)',
+                            onCallTriggered: () {
+                              final log = _getTeacherArchiveLogRef(tCode);
+                              log['calls_count'] = (log['calls_count'] ?? 0) + 1;
+                              if (mounted) setState(() {});
+                              unawaited(_syncTeacherLogsToCloudAndMemory());
+                            },
+                            style: const TextStyle(
+                              color: Color(0xFF38BDF8),
+                              fontSize: 11,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            content: SizedBox(
+              width: 460,
+              height: 400,
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(color: const Color(0xFF1F2937), borderRadius: BorderRadius.circular(8)),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceAround,
+                        children: [
+                          Text('📞 مكالمات: ${log['calls_count'] ?? 0}', style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                          Text('💬 إشعارات: ${history.length}', style: const TextStyle(color: Color(0xFFFDE047), fontSize: 12, fontWeight: FontWeight.bold)),
+                          Text('تم الرد: ${log['responded'] ?? 'لا'}', style: const TextStyle(color: Color(0xFF34D399), fontSize: 12, fontWeight: FontWeight.bold)),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    const Text('📜 سجل الإشعارات والمراسلات التفصيلي (يمكن حذف الخطأ 🗑️):', style: TextStyle(color: Color(0xFF93C5FD), fontSize: 12, fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 6),
+                    if (history.isEmpty)
+                      const Text('لا توجد إشعارات مسجلة في سجل هذا الأستاذ بعد.', style: TextStyle(color: Colors.white54, fontSize: 11.5))
+                    else
+                      ...history.asMap().entries.map((entry) {
+                        final idx = entry.key;
+                        final item = Map<String, dynamic>.from(entry.value as Map);
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 6),
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(color: const Color(0xFF1F2937), borderRadius: BorderRadius.circular(6)),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  '📅 [${item['sent_at'] ?? item['date']}] - ${item['details']}\n(${item['category']} | ${item['communication_type'] ?? ''})',
+                                  style: const TextStyle(color: Colors.white70, fontSize: 10.5, height: 1.4),
+                                ),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.delete_outline, color: Color(0xFFEF4444), size: 18),
+                                onPressed: () {
+                                  setDState(() {
+                                    history.removeAt(idx);
+                                    log['history'] = history;
+                                    log['notifications_count'] = history.length;
+                                  });
+                                  if (mounted) setState(() {});
+                                  unawaited(_syncTeacherLogsToCloudAndMemory());
+                                },
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إغلاق', style: TextStyle(color: Colors.grey))),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFDC2626)),
+                icon: const Icon(Icons.print, size: 14, color: Colors.white),
+                label: const Text('تصدير PDF', style: TextStyle(color: Colors.white)),
+                onPressed: () async {
+                  final items = history.map((h) {
+                    final m = Map<String, dynamic>.from(h as Map);
+                    return {
+                      'code': tCode,
+                      'name': tName,
+                      'subject': tSubject,
+                      'log': log,
+                      'date': (m['date'] ?? '').toString(),
+                      'category': (m['category'] ?? '').toString(),
+                      'details': (m['details'] ?? '').toString(),
+                      'author': (m['author'] ?? _currentAdminName).toString(),
+                      'reply_details': (m['reply_details'] ?? '').toString(),
+                    };
+                  }).toList();
+                  await _exportTeachersArchiveToPDF('بطاقة_$tName', items);
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
   @override
   Widget build(BuildContext context) {
     return Directionality(
@@ -16237,15 +20145,15 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
       child: Scaffold(
         bottomNavigationBar: Container(
           padding: const EdgeInsets.all(10),
-          color: const Color(0xFF111827),
+          color: AppThemeHelper.surfaceAlt(context),
           child: Row(
             children: [
               Expanded(
                 child: ElevatedButton.icon(
-                  onPressed: () => _showUserGuide(context),
-                  icon: const Icon(Icons.menu_book, size: 14, color: Colors.white),
-                  label: const Text('الدليل', style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
-                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF2563EB), padding: const EdgeInsets.symmetric(vertical: 8)),
+                  onPressed: () => openAppDocumentsFolder(context),
+                  icon: const Icon(Icons.folder_open, size: 14, color: Colors.white),
+                  label: const Text('مجلد الوثائق', style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
+                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0D9488), padding: const EdgeInsets.symmetric(vertical: 8)),
                 ),
               ),
               const SizedBox(width: 4),
@@ -16291,8 +20199,8 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
           ),
         ),
         body: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(colors: [Color(0xFF1E1B4B), Color(0xFF111827)], begin: Alignment.topCenter, end: Alignment.bottomCenter),
+          decoration: BoxDecoration(
+            gradient: AppThemeHelper.pageGradient(context),
           ),
           child: Padding(
             padding: const EdgeInsets.all(10),
@@ -16513,104 +20421,165 @@ class _TeachersPortalPageState extends State<TeachersPortalPage> with WidgetsBin
                           decoration: BoxDecoration(color: const Color(0xFF1F2937), borderRadius: BorderRadius.circular(10)),
                           child: _selectedTeacherDetails == null
                               ? const Center(child: Text('اختر أستاذاً لعرض التفاصيل ولوحة الإشعارات', style: TextStyle(color: Colors.grey, fontSize: 12)))
-                              : ListView(
-                            children: [
-                              const Text('📌 معلومات الأستاذ(ة) والمتابعة الإدارية', style: TextStyle(color: Color(0xFFFDE047), fontWeight: FontWeight.bold, fontSize: 14)),
-                              const Divider(color: Color(0xFF374151)),
+                              : Builder(
+                            builder: (context) {
+                              final tMap = Map<String, dynamic>.from(_selectedTeacherDetails!);
+                              final String tName = (tMap['name'] ?? '').toString();
+                              final String tCode = (tMap['code'] ?? '').toString();
+                              final String tPhone = (tMap['phone'] ?? 'غير متوفر').toString().trim();
+                              final bool hasValidPhone = tPhone.isNotEmpty && tPhone != 'غير متوفر' && tPhone != 'null';
+                              final String todayStr = DateFormat('yyyy-MM-dd').format(DateTime.now());
+                              final String? leaveReason = TeacherLeaveService.getLeaveReasonOnDate(tName, todayStr);
+                              final counts = _getTeacherNotesCounts(tMap);
+                              final tLog = _getTeacherLog(tCode);
 
-                              Row(
+                              return ListView(
                                 children: [
-                                  const Text('• المادة: ', style: TextStyle(color: Colors.white70, fontSize: 12)),
-                                  Text(_selectedTeacherDetails!['subject'] ?? 'غير محدد', style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 12, fontWeight: FontWeight.bold)),
-                                ],
-                              ),
-                              const SizedBox(height: 8),
-
-                              const Text('• الأقسام المسندة:', style: TextStyle(color: Colors.white70, fontSize: 12)),
-                              const SizedBox(height: 6),
-                              Wrap(
-                                spacing: 6.0,
-                                runSpacing: 6.0,
-                                children: (_selectedTeacherDetails!['classes'] ?? 'غير محدد').toString().split(',').map((cls) {
-                                  String cleanCls = cls.trim();
-                                  if (cleanCls.isEmpty) return const SizedBox.shrink();
-                                  return Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                    decoration: BoxDecoration(color: const Color(0xFF374151), borderRadius: BorderRadius.circular(6), border: Border.all(color: const Color(0xFF4B5563))),
-                                    child: Text(cleanCls, style: const TextStyle(color: Color(0xFFE5E7EB), fontSize: 10, fontWeight: FontWeight.w600)),
-                                  );
-                                }).toList(),
-                              ),
-
-                              const Divider(color: Color(0xFF374151), height: 25),
-
-                              Row(
-                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                children: [
-                                  Expanded(
-                                    child: Text('👤 الأستاذ(ة): ${_selectedTeacherDetails!['name']}', style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold)),
-                                  ),
-                                  if (_selectedTeacherDetails!['phone'] != 'غير متوفر' && _selectedTeacherDetails!['phone'].toString().trim().isNotEmpty)
-                                    ElevatedButton.icon(
-                                      onPressed: () => _showWhatsAppTemplates(context, _selectedTeacherDetails!['phone'], _selectedTeacherDetails!['name'], _selectedTeacherDetails!['code']),
-                                      icon: const Icon(Icons.chat, size: 12, color: Colors.white),
-                                      label: const Text('واتساب', style: TextStyle(color: Colors.white, fontSize: 9)),
-                                      style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF25D366), padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2), minimumSize: const Size(0, 24)),
-                                    ),
-                                ],
-                              ),
-                              const SizedBox(height: 6),
-
-                              InkWell(
-                                onTap: () => _makePhoneCallWithCounter(_selectedTeacherDetails!['phone'], _selectedTeacherDetails!['code']),
-                                onLongPress: () {
-                                  String phone = (_selectedTeacherDetails!['رقم الهاتف'] ?? _selectedTeacherDetails!['phone'] ?? '').toString();
-                                  if (phone.isNotEmpty && phone != 'غير متوفر' && phone != 'null') {
-                                    Clipboard.setData(ClipboardData(text: phone));
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      const SnackBar(content: Text('📋 تم نسخ رقم هاتف الأستاذ بنجاح')),
-                                    );
-                                  }
-                                },
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(vertical: 2.0),
-                                  child: Row(
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                     children: [
-                                      const Text('📞 هاتف الأستاذ(ة): ', style: TextStyle(color: Colors.white70, fontSize: 11)),
-                                      Text(
-                                        _selectedTeacherDetails!['phone'] ?? 'غير متوفر',
-                                        style: TextStyle(
-                                          color: (_selectedTeacherDetails!['phone'] == 'غير متوفر' || _selectedTeacherDetails!['phone'].toString().trim().isEmpty) ? Colors.grey : const Color(0xFF38BDF8),
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 12,
-                                          decoration: (_selectedTeacherDetails!['phone'] == 'غير متوفر' || _selectedTeacherDetails!['phone'].toString().trim().isEmpty) ? TextDecoration.none : TextDecoration.underline,
+                                      const Expanded(
+                                        child: Text('📌 معلومات الأستاذ(ة) والمتابعة الإدارية', style: TextStyle(color: Color(0xFFFDE047), fontWeight: FontWeight.bold, fontSize: 14)),
+                                      ),
+                                      IconButton(
+                                        tooltip: 'رخص الأستاذ(ة)',
+                                        icon: const Icon(Icons.event_busy, color: Color(0xFFFCA5A5), size: 20),
+                                        onPressed: () => _showTeacherLeaveQuickDialog(tName),
+                                      ),
+                                      InkWell(
+                                        onTap: () => _showTeacherCardDialog(tMap),
+                                        child: Container(
+                                          padding: const EdgeInsets.all(7),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFF8B5CF6),
+                                            borderRadius: BorderRadius.circular(8),
+                                          ),
+                                          child: const Icon(Icons.badge, size: 20, color: Colors.white),
                                         ),
                                       ),
-                                      const SizedBox(width: 4),
-                                      if (_selectedTeacherDetails!['phone'] != 'غير متوفر' && _selectedTeacherDetails!['phone'].toString().trim().isNotEmpty)
-                                        const Icon(Icons.phone, size: 12, color: Color(0xFF38BDF8)),
                                     ],
                                   ),
-                                ),
-                              ),
-
-                              const Divider(color: Color(0xFF374151), height: 25),
-
-                              Container(
-                                padding: const EdgeInsets.all(10),
-                                decoration: BoxDecoration(color: const Color(0xFF374151), borderRadius: BorderRadius.circular(8)),
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.spaceAround,
-                                  children: [
-                                    Text('📞 مكالمات صادرة: ${_getTeacherLog(_selectedTeacherDetails!['code'])['calls_count']}', style: const TextStyle(color: Colors.white, fontSize: 12)),
-                                    Text('💬 إشعارات مرسلة: ${_getTeacherLog(_selectedTeacherDetails!['code'])['notifications_count']}', style: const TextStyle(color: Color(0xFFFDE047), fontSize: 12)),
+                                  if (leaveReason != null) ...[
+                                    const SizedBox(height: 6),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFF7F1D1D).withValues(alpha: 0.5),
+                                        borderRadius: BorderRadius.circular(8),
+                                        border: Border.all(color: const Color(0xFFEF4444)),
+                                      ),
+                                      child: Text(
+                                        '🏖️ الأستاذ(ة) $leaveReason اليوم ($todayStr)',
+                                        style: const TextStyle(color: Color(0xFFFECACA), fontSize: 11.5, fontWeight: FontWeight.bold),
+                                      ),
+                                    ),
                                   ],
-                                ),
-                              ),
-                            ],
+                                  const Divider(color: Color(0xFF374151)),
+
+                                  Row(
+                                    children: [
+                                      const Text('• المادة: ', style: TextStyle(color: Colors.white70, fontSize: 12)),
+                                      Text(tMap['subject'] ?? 'غير محدد', style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 12, fontWeight: FontWeight.bold)),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Row(
+                                    children: [
+                                      const Text('• حالة مسك النقط: ', style: TextStyle(color: Colors.white70, fontSize: 11.5)),
+                                      Text(
+                                        '🟢 ممسوكة: ${counts['entered']}   |   🟠 متبقية: ${counts['notEntered']}',
+                                        style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 8),
+
+                                  const Text('• الأقسام المسندة:', style: TextStyle(color: Colors.white70, fontSize: 12)),
+                                  const SizedBox(height: 6),
+                                  Wrap(
+                                    spacing: 6.0,
+                                    runSpacing: 6.0,
+                                    children: (tMap['classes'] ?? 'غير محدد').toString().split(',').map((cls) {
+                                      String cleanCls = cls.trim();
+                                      if (cleanCls.isEmpty) return const SizedBox.shrink();
+                                      final bool filled = _isSubjectNotesEnteredForClass(cleanCls, (tMap['subject'] ?? '').toString());
+                                      return Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                        decoration: BoxDecoration(
+                                          color: filled ? const Color(0xFF065F46) : const Color(0xFF374151),
+                                          borderRadius: BorderRadius.circular(6),
+                                          border: Border.all(color: filled ? const Color(0xFF34D399) : const Color(0xFF4B5563)),
+                                        ),
+                                        child: Text(cleanCls, style: const TextStyle(color: Color(0xFFE5E7EB), fontSize: 10, fontWeight: FontWeight.w600)),
+                                      );
+                                    }).toList(),
+                                  ),
+
+                                  const Divider(color: Color(0xFF374151), height: 22),
+
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      Expanded(
+                                        child: Text('👤 الأستاذ(ة): $tName', style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold)),
+                                      ),
+                                      if (hasValidPhone)
+                                        ElevatedButton.icon(
+                                          onPressed: () => _showWhatsAppTemplates(context, tPhone, tName, tCode),
+                                          icon: const Icon(Icons.chat, size: 12, color: Colors.white),
+                                          label: const Text('إشعارات / واتساب', style: TextStyle(color: Colors.white, fontSize: 10)),
+                                          style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF25D366), padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2), minimumSize: const Size(0, 26)),
+                                        ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+
+                                  Row(
+                                    children: [
+                                      const Text('📞 هاتف الأستاذ(ة): ', style: TextStyle(color: Colors.white70, fontSize: 11)),
+                                      Flexible(
+                                        child: SmartPhoneText(
+                                          phone: tPhone,
+                                          copyLabel: 'رقم الأستاذ(ة)',
+                                          onCallTriggered: () {
+                                            final log = _getTeacherArchiveLogRef(tCode);
+                                            log['calls_count'] = (log['calls_count'] ?? 0) + 1;
+                                            if (mounted) setState(() {});
+                                            unawaited(_syncTeacherLogsToCloudAndMemory());
+                                          },
+                                          style: const TextStyle(
+                                            color: Color(0xFF38BDF8),
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+
+                                  const Divider(color: Color(0xFF374151), height: 22),
+
+                                  Container(
+                                    padding: const EdgeInsets.all(10),
+                                    decoration: BoxDecoration(color: const Color(0xFF374151), borderRadius: BorderRadius.circular(8)),
+                                    child: Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Text('📞 مكالمات صادرة: ${tLog['calls_count'] ?? 0}', style: const TextStyle(color: Colors.white, fontSize: 11.5)),
+                                        Text('💬 إشعارات مرسلة: ${tLog['notifications_count'] ?? 0}', style: const TextStyle(color: Color(0xFFFDE047), fontSize: 11.5)),
+                                        InkWell(
+                                          onTap: () => _showTeacherManualCounterDialog(tCode),
+                                          child: const Icon(Icons.edit, size: 17, color: Color(0xFFFDE047)),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              );
+                            },
                           ),
                         ),
-                      ), // إغلاق Expanded (flex: 7)
+                      ),
                     ], // إغلاق قائمة عناصر Row
                   ), // إغلاق Row
                 ), // إغلاق Expanded الخارجي
@@ -16671,9 +20640,7 @@ List generateTeachersPortalData(List timetableRows, List profsRows) {
     });
 
     String rawPhone = (prof['رقم الهاتف'] ?? prof['phone'] ?? prof['الهاتف'])?.toString().trim() ?? '';
-    if (rawPhone.endsWith('.0')) {
-      rawPhone = rawPhone.substring(0, rawPhone.length - 2);
-    }
+    rawPhone = rawPhone.replaceAll(RegExp(r'\.0+$'), '');
 
     String lowerPhone = rawPhone.toLowerCase();
     bool isNoPhone = rawPhone.isEmpty || lowerPhone == 'null' || lowerPhone == 'nan' || lowerPhone == '0' || rawPhone == '-' || rawPhone.contains('غير متوفر');
@@ -16682,10 +20649,8 @@ List generateTeachersPortalData(List timetableRows, List profsRows) {
     if (isNoPhone) {
       finalPhone = 'غير متوفر';
     } else {
-      if (rawPhone.length == 9 && !rawPhone.startsWith('0')) {
-        rawPhone = '0$rawPhone';
-      }
-      finalPhone = rawPhone;
+      final String normalized = _normalizeAdminPhone(rawPhone);
+      finalPhone = normalized.isNotEmpty ? normalized : rawPhone;
     }
 
     finalTeachersList.add({
@@ -16736,14 +20701,23 @@ class _SettingsPageState extends State<SettingsPage> {
   String? _schoolLogoBase64;
   String? _ministryLogoBase64;
   String _currentDeviceId = 'PC-ARJAN-01';
-  StreamSubscription<DocumentSnapshot>? _deviceStatusSubscription; // 👈 الآن أصبح مستخدماً
+  bool _autoPrewarmEnabled = true;
+  StreamSubscription<DocumentSnapshot>? _deviceStatusSubscription;
 
   @override
   void initState() {
     super.initState();
+    _loadAutoPrewarmState();
     _loadSettingsData().then((_) {
-      _listenToDeviceActivationStatus(); // 👈 تفعيل المراقبة هنا
+      _listenToDeviceActivationStatus();
     });
+  }
+
+  Future<void> _loadAutoPrewarmState() async {
+    final enabled = await DocumentPrewarmService.isAutoPrewarmEnabled();
+    if (mounted) {
+      setState(() => _autoPrewarmEnabled = enabled);
+    }
   }
 
   @override
@@ -16784,7 +20758,18 @@ class _SettingsPageState extends State<SettingsPage> {
 
                     return ListTile(
                       title: Text(device['admin_name'] ?? 'بدون اسم', style: const TextStyle(color: Colors.white)),
-                      subtitle: Text('${device['admin_phone']} | $devId', style: const TextStyle(color: Colors.grey, fontSize: 11)),
+                      subtitle: Wrap(
+                        spacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          SmartPhoneText(
+                            phone: (device['admin_phone'] ?? '').toString(),
+                            copyLabel: 'هاتف العضو',
+                            style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 11, fontWeight: FontWeight.bold),
+                          ),
+                          Text('| $devId', style: const TextStyle(color: Colors.grey, fontSize: 11)),
+                        ],
+                      ),
                       trailing: ElevatedButton(
                         style: ElevatedButton.styleFrom(backgroundColor: Colors.green),
                         onPressed: () async {
@@ -17335,7 +21320,18 @@ class _SettingsPageState extends State<SettingsPage> {
                                                 style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
                                               ),
                                               const SizedBox(height: 2),
-                                              Text('الهاتف: $adminPhone', style: const TextStyle(color: Color(0xFF93C5FD), fontSize: 11)),
+                                              Row(
+                                                children: [
+                                                  const Text('الهاتف: ', style: TextStyle(color: Color(0xFF93C5FD), fontSize: 11)),
+                                                  Flexible(
+                                                    child: SmartPhoneText(
+                                                      phone: adminPhone,
+                                                      copyLabel: 'هاتف $adminName',
+                                                      style: const TextStyle(color: Color(0xFF93C5FD), fontSize: 11, fontWeight: FontWeight.bold),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
                                             ],
                                           ),
                                         ),
@@ -17480,7 +21476,18 @@ class _SettingsPageState extends State<SettingsPage> {
                             children: [
                               Text('الاسم: $adminName', style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold)),
                               const SizedBox(height: 2),
-                              Text('رقم الهاتف: $adminPhone', style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 11)),
+                              Row(
+                                children: [
+                                  const Text('رقم الهاتف: ', style: TextStyle(color: Color(0xFF38BDF8), fontSize: 11)),
+                                  Flexible(
+                                    child: SmartPhoneText(
+                                      phone: adminPhone,
+                                      copyLabel: 'هاتف $adminName',
+                                      style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 11, fontWeight: FontWeight.bold),
+                                    ),
+                                  ),
+                                ],
+                              ),
                               const SizedBox(height: 8),
                               Row(
                                 children: [
@@ -17616,8 +21623,369 @@ class _SettingsPageState extends State<SettingsPage> {
     } catch (_) {}
   }
 
+  static const String _assistantSystemContext = '''
+أنت "مساعد أرجان الذكي" المدمج داخل تطبيق التدبير الإداري (Arjan Admin ERP - v${GitHubInAppUpdater.currentVersion}) الخاص بالإدارة التربوية بالمغرب.أجب دائماً باللغة العربية الواضحة (أو الدارجة المهنية المبسطة إذا سُئلت بها) وبخطوات عملية مختصرة.
+
+فيما يلي السياق الكامل لبنية التطبيق ووظيفة كل بوابة وصيغ الملفات:
+1. لوحة التحكم الرئيسية تضم 8 بوابات:
+- مركز الاستيراد والبيانات
+- إدارة التلاميذ والأولياء
+- بوابة الأساتذة
+- استعمال الزمن
+- بوابة الغياب
+- مولّد الوثائق
+- الإحصاءات المتكاملة
+- الإعدادات
+
+2. صيغ ملفات Excel / CSV وطريقة الاستيراد والدمج:
+- ملف الأولياء: ملف CSV UTF-8 (فاصلة أو فاصلة منقوطة) مستخرج عبر دمج أوراق Tuteur من ملفات مسار بواسطة Excel Power Query (يستخرج العمود H لرقم البطاقة الوطنية CIN، واسم وهواتف الوصي والأب والأم، والمهنة والعنوان). يضم أيضاً زر "تعديل سريع لأرقام التلميذ" و"إصلاح الأرقام الخاطئة".
+- ملف التلاميذ: ملف Excel الرسمي من مسار (.xlsx) عبر 3 خيارات:
+  1) ملف التلاميذ الأساسي (ListEleve_*.xlsx).
+  2) التلاميذ الوافدين (ListEleveRecus) - يرتبط بمجلد حركية التلاميذ.
+  3) التلاميذ المغادرين (ListElevePartant) - يرتبط بمجلد حركية التلاميذ.
+- القن السري: القن السري للتلاميذ بصيغة CSV، والقن السري للأولياء بصيغة Excel (.xlsx).
+- ملف الأطر: تصدير قالب جاهز (liste_cadres.xlsx) فيه لائحة الأساتذة المستخرجة من استعمال الزمن + أطر الإدارة (العمود F المهمة و G الهاتف)، ثم تعبئة الهواتف واستيراده.
+- استعمال الزمن: ملف CSV المُصدّر من برنامج FET (الأعمدة: Subject, Teachers, Students Sets, Day, Hour, Room).
+- فروض المراقبة المستمرة: ملفات CSV حسب المستوى والمسلك (تحتفظ بالفرض 1 والفرض 2 معاً)، أو نماذج أوراق التنقيط (.xlsx) حسب شعبة الآداب وشعبة العلوم لاستخلاص وجود الأنشطة المندمجة وعدد الفروض تلقائياً.
+- أجندة الفروض والامتحانات والعطل: تحميل نموذج الإكسل الموحد الجاهز بـ 3 أوراق (جدولة_الفروض، الامتحانات_والمحطات، لائحة_العطل من المقرر 077-26) أو استيراد الجدول الأفقي للناظر مباشرة.
+- الغياب الشهري التراكمي: ملفات مسار (.xlsx أو .csv)؛ يقوم التطبيق بدمج الأشهر تراكمياً دون تكرار مع إمكانية حذف أي شهر.
+- المواظبة والسلوك: تصدير واستيراد قالب Excel لحساب النقطة على 20 تلقائياً مع حفظ سجل زمني (Timestamp + history_log) لكل تعديل.
+- ملاحظة مهمة: ملفات Excel القديمة بصيغة (.xls 97-2003) يجب فتحها في Excel وحفظها بصيغة (.xlsx) قبل الاستيراد.
+
+3. وظائف البوابات والأزرار:
+- بوابة إدارة التلاميذ والأولياء: البحث بالاسم/القسم/مسار/الهاتف، التحديد المتعدد، إرسال إشعارات SMS/واتساب فردية أو تتابعية، الغياب اليومي، إشعار النقط، لائحة "معلقة بمسار" لتحديث الأرقام، البطاقة التربوية الشاملة (PDF + زيارات الولي + ملاحظات الأساتذة + تتبع حالة كل إشعار: تم الرد/الحضور/الحل)، والأرشيف واستيراد رسائل SMS وواتساب القديمة.
+- بوابة الأساتذة: تتبع مسك النقط (الكل / الفرض 1 / الفرض 2 + تذكير جماعي)، الموجهون للإدارة، الحالة الصحية، تواصل الأولياء والأساتذة، الحالات الانضباطية، رخص الأساتذة، وبطاقة الأستاذ.
+- زر ARJAN في الشريط السفلي لكل بوابة: يفتح دليل أرقام الإدارة التربوية ورقم المطور (0706438755) مع أزرار الاتصال والواتساب والـ SMS والنسخ والرسالة الجماعية.
+- زر «مجلد الوثائق»: يفتح مباشرة مجلد حفظ وثائق التطبيق (Downloads/التدبير الإداري على Windows، أو قائمة الملفات المحفوظة على الهاتف).
+- بوابة الغياب: الإدخال السريع المتتالي برقم الترتيب أو الاسم ثم زر ESPACE، أرشفة وإرسال SMS جماعي، سكان الورقة الأسبوعية بالذكاء الاصطناعي (دمج غير إتلافي)، والتعبئة الآمنة في مسار على Windows عبر Microsoft Edge (تشغيل Edge بالمنفذ `--remote-debugging-port=9222` عبر massar_cdp_sync.py).
+- مولّد الوثائق: التقرير الذكي بالدارجة أو التسجيل الصوتي (AI)، اللوائح، التقارير السلوكية والجماعية، دفتر/ورقة التنقيط، مسك النقط بالكاميرا/الصوت، محضر الدعم والتعويض، حركية التلاميذ، التطبيب، الإشعارات والالتزامات، قصاصات القن السري، وأوراق الغياب الأسبوعية.
+- الإعدادات: صانع ترويسة الوزارة 600 DPI، رفع الشعارات، إدارة الأعضاء وطلبات الأجهزة، الرقم السري للمسح، التجهيز التلقائي في الخلفية عند التشغيل، الوضع الليلي/الفاتح، والمساعد الذكي.
+''';
+
+  String _offlineAssistantFallback(String question) {
+    final q = question.toLowerCase();
+    if (q.contains('اولياء') || q.contains('أولياء') || q.contains('power query') || q.contains('دمج') || q.contains('csv')) {
+      return '📌 طريقة تجهيز ودمج ملف الأولياء:\n'
+          '1. ضع جميع ملفات الأقسام في مجلد واحد.\n'
+          '2. في Excel: Données ← Obtenir des données ← À partir d\'un fichier ← Dossier ثم اختر ورقة Tuteur واضغط Combiner et charger.\n'
+          '3. احفظ الملف بصيغة: CSV UTF-8 (*.csv) لضمان دعم العربية.\n'
+          '4. في التطبيق افتح «مركز الاستيراد» ← الزر الأصفر «ملف الأولياء» ← «استيراد ملف جديد».';
+    }
+    if (q.contains('edge') || q.contains('مسار') || q.contains('تعبئة') || q.contains('9222')) {
+      return '🚀 التعبئة التلقائية في مسار (Edge على Windows):\n'
+          '1. افتح Edge عبر الاختصار المزود بالخيار: --remote-debugging-port=9222\n'
+          '2. سجّل الدخول لمسار وافتح جدول الغياب اليومي للقسم والتاريخ.\n'
+          '3. في «بوابة الغياب» سجّل المتغيبين بسرعة بزر ESPACE ثم اضغط زر 🚀 «تعبئة في مسار (Edge)».\n'
+          '4. سيعلّم السكربت الساعات ويلوّن الصفوف بالأخضر لتراجعها وتضغط حفظ بيدك.';
+    }
+    if (q.contains('تلاميذ') || q.contains('وافد') || q.contains('مغادر') || q.contains('حركية')) {
+      return '🎓 ملفات التلاميذ وحركيتهم:\n'
+          '• ملف التلاميذ الأساسي: ملف مسار ListEleve_*.xlsx.\n'
+          '• عند الضغط على الزر الأخضر «ملف التلاميذ» تجد 3 أقسام: الأساسي، الوافدين (ListEleveRecus)، والمغادرين (ListElevePartant).\n'
+          '• الوافدون والمغادرون يُربطون تلقائياً بمجلد «حركية التلاميذ» داخل مولد الوثائق لطباعة طلبات وإرساليات الملفات المدرسية.';
+    }
+    if (q.contains('استعمال الزمن') || q.contains('fet')) {
+      return '📅 استيراد استعمال الزمن:\n'
+          '• صدّر جدول الحصص بصيغة CSV من برنامج FET بحيث يحتوي على الأعمدة:\n'
+          'Subject, Teachers, Students Sets, Day, Hour, Room\n'
+          '• استورده من «مركز الاستيراد» ← «استعمال الزمن»، ليتم ربطه بجميع البوابات (بوابة الأساتذة، بوابة الغياب، القاعات، والوثائق).';
+    }
+    if (q.contains('شعار') || q.contains('ترويسة') || q.contains('لوغو')) {
+      return '🏛️ إعداد الشعارات والترويسة:\n'
+          'من بوابة الإعدادات يمكنك استخدام «صانع ترويسة الوزارة الاحترافي» لتوليد ترويسة رسمية 600 DPI بالعربية وتيفيناغ واعتمادها مباشرة، كما يمكنك رفع لوغو المؤسسة على اليسار.';
+    }
+    if (q.contains('xls') || q.contains('خطأ') || q.contains('قراءة')) {
+      return '⚠️ حل مشكلة قراءة ملفات Excel القديمة (.xls):\n'
+          'إذا صدّر مسار ملفاً بصيغة .xls القديمة، افتحه في Excel ثم اختر Enregistrer sous بصيغة Excel Workbook (.xlsx) ثم أعد استيراده داخل التطبيق.';
+    }
+    return '🤖 أنا مساعد أرجان الذكي!\n'
+        'يمكنك سؤالي عن:\n'
+        '• دمج ملفات الأولياء (CSV UTF-8 / Power Query)\n'
+        '• استيراد التلاميذ والوافدين والمغادرين واستعمال الزمن (FET)\n'
+        '• المسك السريع للغياب والتعبئة في Edge (المنفذ 9222)\n'
+        '• صانع ترويسة الوزارة، مولد الوثائق، أو أي زر في التطبيق.';
+  }
+
+  Future<void> _showAiAssistantBotDialog(BuildContext context) async {
+    final List<Map<String, String>> messages = [
+      {
+        'role': 'bot',
+        'text': 'مرحباً بك في مساعد أرجان الذكي 🤖!\nأنا مبرمج بمعرفة كاملة حول بنية التطبيق، صيغ ملفات مسار و Excel و FET، وطريقة عمل كل بوابة وزر.\nاسألني أي سؤال أو اختر أحد الأسئلة السريعة أدناه:',
+      },
+    ];
+    final TextEditingController inputCtrl = TextEditingController();
+    final ScrollController scrollCtrl = ScrollController();
+    bool isThinking = false;
+    String connectionLabel = 'جاري فحص الاتصال...';
+    Color connectionColor = const Color(0xFFFDE047);
+
+    Future<bool> checkOnlineConnection() async {
+      if (!CloudAiService.enabled) return false;
+      if (kIsWeb) return true;
+      try {
+        final res = await InternetAddress.lookup('generativelanguage.googleapis.com')
+            .timeout(const Duration(seconds: 4));
+        return res.isNotEmpty && res.first.rawAddress.isNotEmpty;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    final bool initialOnline = await checkOnlineConnection();
+    connectionLabel = initialOnline
+        ? 'متصل بالذكاء السحابي 🟢'
+        : 'بدون اتصال بالسحابة (الوضع المحلي الذكي 🟠)';
+    connectionColor = initialOnline ? const Color(0xFF34D399) : const Color(0xFFF59E0B);
+
+    if (!context.mounted) return;
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (dCtx, setDState) {
+          Future<void> sendQuestion(String rawQuestion) async {
+            final q = rawQuestion.trim();
+            if (q.isEmpty || isThinking) return;
+            inputCtrl.clear();
+            setDState(() {
+              messages.add({'role': 'user', 'text': q});
+              isThinking = true;
+            });
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (scrollCtrl.hasClients) {
+                scrollCtrl.animateTo(
+                  scrollCtrl.position.maxScrollExtent,
+                  duration: const Duration(milliseconds: 250),
+                  curve: Curves.easeOut,
+                );
+              }
+            });
+
+            String answer = '';
+            try {
+              final bool online = await checkOnlineConnection();
+              if (!online) {
+                setDState(() {
+                  connectionLabel = 'بدون اتصال بالإنترنت — وضع محلي 🟠';
+                  connectionColor = const Color(0xFFF59E0B);
+                });
+                answer = '${_offlineAssistantFallback(q)}\n\n(ℹ️ تعذر الاتصال بالسحابة حالياً، تم الرد من قاعدة المعرفة المحلية المدمجة).';
+              } else {
+                setDState(() {
+                  connectionLabel = 'متصل بالذكاء السحابي 🟢';
+                  connectionColor = const Color(0xFF34D399);
+                });
+                final recentHistory = messages
+                    .skip(messages.length > 7 ? messages.length - 7 : 0)
+                    .map((m) => '${m['role'] == 'user' ? 'المستخدم' : 'المساعد'}: ${m['text']}')
+                    .join('\n');
+
+                final fullPrompt = '''
+$_assistantSystemContext
+
+حالة المؤسسة الحالية في التطبيق:
+- اسم المؤسسة: $_schoolName
+- كود المؤسسة: $_schoolCode
+- عدد التلاميذ المستوردين: ${globalStudentsData.length}
+- عدد حصص استعمال الزمن: ${globalTimetableRows.length}
+- عدد الأطر: ${globalProfsRows.length}
+
+سجل المحادثة الأخيرة:
+$recentHistory
+
+أجب بدقة ووضوح عن آخر سؤال للمستخدم.
+''';
+                answer = await CloudAiService.generateText(fullPrompt, temperature: 0.25);
+              }
+            } catch (e) {
+              setDState(() {
+                connectionLabel = 'تعذر الاتصال السحابي — وضع محلي 🟠';
+                connectionColor = const Color(0xFFF59E0B);
+              });
+              answer = '${_offlineAssistantFallback(q)}\n\n(⚠️ ملاحظة: تعذر إتمام الطلب السحابي: $e)';
+            }
+
+            if (dCtx.mounted) {
+              setDState(() {
+                messages.add({'role': 'bot', 'text': answer.trim()});
+                isThinking = false;
+              });
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (scrollCtrl.hasClients) {
+                  scrollCtrl.animateTo(
+                    scrollCtrl.position.maxScrollExtent,
+                    duration: const Duration(milliseconds: 250),
+                    curve: Curves.easeOut,
+                  );
+                }
+              });
+            }
+          }
+
+          return Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              backgroundColor: AppThemeHelper.surface(dCtx),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              titlePadding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+              title: Row(
+                children: [
+                  const CircleAvatar(
+                    backgroundColor: Color(0xFF0EA5E9),
+                    child: Icon(Icons.smart_toy, color: Colors.white),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'مساعد أرجان الذكي (روبوت الدعم)',
+                          style: TextStyle(color: AppThemeHelper.textPrimary(dCtx), fontSize: 15, fontWeight: FontWeight.bold),
+                        ),
+                        Text(
+                          connectionLabel,
+                          style: TextStyle(color: connectionColor, fontSize: 10.5, fontWeight: FontWeight.bold),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'مسح المحادثة',
+                    icon: Icon(Icons.delete_sweep, color: AppThemeHelper.textSecondary(dCtx), size: 20),
+                    onPressed: () {
+                      setDState(() {
+                        messages.removeRange(1, messages.length);
+                      });
+                    },
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.close, color: AppThemeHelper.textSecondary(dCtx)),
+                    onPressed: () => Navigator.pop(ctx),
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: 540,
+                height: 470,
+                child: Column(
+                  children: [
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          for (final qChip in [
+                            'كيف أدمج ملفات الأولياء CSV؟',
+                            'كيف أشغل التعبئة في Edge؟',
+                            'صيغ ملفات مسار و FET المطلوبة؟',
+                            'كيف أصمم ترويسة الوزارة؟',
+                          ])
+                            Padding(
+                              padding: const EdgeInsets.only(left: 6),
+                              child: ActionChip(
+                                backgroundColor: AppThemeHelper.cardMuted(dCtx),
+                                label: Text(qChip, style: TextStyle(color: AppThemeHelper.accentLink(dCtx), fontSize: 11, fontWeight: FontWeight.bold)),
+                                onPressed: () => sendQuestion(qChip),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: AppThemeHelper.surfaceAlt(dCtx),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: AppThemeHelper.border(dCtx)),
+                        ),
+                        child: ListView.builder(
+                          controller: scrollCtrl,
+                          itemCount: messages.length + (isThinking ? 1 : 0),
+                          itemBuilder: (_, idx) {
+                            if (isThinking && idx == messages.length) {
+                              return const Padding(
+                                padding: EdgeInsets.symmetric(vertical: 8),
+                                child: Row(
+                                  children: [
+                                    SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF0EA5E9))),
+                                    SizedBox(width: 8),
+                                    Text('جاري تحليل سؤالك...', style: TextStyle(color: Color(0xFF0EA5E9), fontSize: 11.5)),
+                                  ],
+                                ),
+                              );
+                            }
+                            final m = messages[idx];
+                            final isUser = m['role'] == 'user';
+                            return Align(
+                              alignment: isUser ? Alignment.centerLeft : Alignment.centerRight,
+                              child: Container(
+                                margin: const EdgeInsets.only(bottom: 8),
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                constraints: const BoxConstraints(maxWidth: 420),
+                                decoration: BoxDecoration(
+                                  color: isUser
+                                      ? const Color(0xFF1D4ED8)
+                                      : AppThemeHelper.cardMuted(dCtx),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: SelectableText(
+                                  m['text'] ?? '',
+                                  style: TextStyle(
+                                    color: isUser ? Colors.white : AppThemeHelper.textPrimary(dCtx),
+                                    fontSize: 12,
+                                    height: 1.45,
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: inputCtrl,
+                            style: TextStyle(color: AppThemeHelper.textPrimary(dCtx), fontSize: 12.5),
+                            decoration: InputDecoration(
+                              hintText: 'اكتب سؤالك حول أي بوابة أو ملف في التطبيق...',
+                              filled: true,
+                              fillColor: AppThemeHelper.surfaceAlt(dCtx),
+                              isDense: true,
+                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                            ),
+                            onSubmitted: sendQuestion,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF0EA5E9),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                          ),
+                          onPressed: isThinking ? null : () => sendQuestion(inputCtrl.text),
+                          icon: const Icon(Icons.send, size: 16, color: Colors.white),
+                          label: const Text('إرسال', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final bool light = AppThemeHelper.isLight(context);
     return Directionality(
       textDirection: TextDirection.rtl,
       child: Scaffold(
@@ -17626,47 +21994,81 @@ class _SettingsPageState extends State<SettingsPage> {
           title: const Text('الإعدادات وإدارة المؤسسة', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white)),
           centerTitle: true,
           elevation: 0,
+          actions: [
+            IconButton(
+              tooltip: 'مجلد الوثائق',
+              icon: const Icon(Icons.folder_open, color: Colors.white),
+              onPressed: () => openAppDocumentsFolder(context),
+            ),
+            IconButton(
+              tooltip: 'مساعد أرجان الذكي (روبوت الدعم)',
+              icon: const Icon(Icons.smart_toy, color: Color(0xFFFDE047)),
+              onPressed: () => _showAiAssistantBotDialog(context),
+            ),
+          ],
         ),
         body: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              colors: [Color(0xFF1E1B4B), Color(0xFF111827)],
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-            ),
+          decoration: BoxDecoration(
+            gradient: AppThemeHelper.pageGradient(context),
           ),
           child: ListView(
             padding: const EdgeInsets.all(16.0),
             children: [
-              const Text('إدارة الحساب والمؤسسة', style: TextStyle(color: Color(0xFF38BDF8), fontWeight: FontWeight.bold, fontSize: 14)),
+              // بطاقة روبوت الذكاء الاصطناعي التفاعلي في أعلى الإعدادات
+              Card(
+                color: light ? const Color(0xFFE0F2FE) : const Color(0xFF0F2942),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: const BorderSide(color: Color(0xFF0EA5E9), width: 1.5),
+                ),
+                child: ListTile(
+                  leading: const CircleAvatar(
+                    backgroundColor: Color(0xFF0EA5E9),
+                    child: Icon(Icons.smart_toy, color: Colors.white),
+                  ),
+                  title: Text(
+                    '🤖 مساعد أرجان الذكي (دليل التطبيق التفاعلي)',
+                    style: TextStyle(color: AppThemeHelper.textPrimary(context), fontWeight: FontWeight.bold, fontSize: 13.5),
+                  ),
+                  subtitle: Text(
+                    'اسأل الروبوت عن صيغ ملفات Excel/مسار، طريقة الدمج، ووظيفة أي بوابة أو زر',
+                    style: TextStyle(color: AppThemeHelper.accentLink(context), fontSize: 11.5),
+                  ),
+                  trailing: const Icon(Icons.chat_bubble_outline, color: Color(0xFF0EA5E9)),
+                  onTap: () => _showAiAssistantBotDialog(context),
+                ),
+              ),
+              const SizedBox(height: 14),
+
+              Text('إدارة الحساب والمؤسسة', style: TextStyle(color: AppThemeHelper.accentLink(context), fontWeight: FontWeight.bold, fontSize: 14)),
               const SizedBox(height: 10),
 
               Card(
-                color: const Color(0xFF1F2937),
+                color: AppThemeHelper.surface(context),
                 child: Column(
                   children: [
                     ListTile(
-                      leading: const Icon(Icons.school, color: Color(0xFFFDE047)),
-                      title: const Text('اسم المؤسسة', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                      leading: Icon(Icons.school, color: AppThemeHelper.accentTitle(context)),
+                      title: Text('اسم المؤسسة', style: TextStyle(color: AppThemeHelper.textPrimary(context), fontWeight: FontWeight.bold)),
                       subtitle: Text(
-                          _regionInfo.isNotEmpty ? '$_schoolName\n$_regionInfo' : _schoolName,
-                          style: const TextStyle(color: Colors.white70, height: 1.3)
+                        _regionInfo.isNotEmpty ? '$_schoolName\n$_regionInfo' : _schoolName,
+                        style: TextStyle(color: AppThemeHelper.textSecondary(context), height: 1.3),
                       ),
                     ),
-                    const Divider(color: Colors.grey),
+                    Divider(color: AppThemeHelper.border(context)),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Row(
+                          Row(
                             children: [
-                              Icon(Icons.image, color: Colors.blue),
-                              SizedBox(width: 12),
+                              const Icon(Icons.image, color: Colors.blue),
+                              const SizedBox(width: 12),
                               Text(
                                 'شعارات المؤسسة والوزارة',
                                 style: TextStyle(
-                                  color: Colors.white,
+                                  color: AppThemeHelper.textPrimary(context),
                                   fontWeight: FontWeight.bold,
                                   fontSize: 15,
                                 ),
@@ -17674,71 +22076,46 @@ class _SettingsPageState extends State<SettingsPage> {
                             ],
                           ),
                           const SizedBox(height: 12),
-                          // 🏛️ زر صانع الترويسة الإدارية الاحترافي للوزارة
                           SizedBox(
                             width: double.infinity,
                             child: ElevatedButton.icon(
                               onPressed: _openMinistryHeaderGenerator,
-                              icon: const Icon(Icons.account_balance,
-                                  size: 19, color: Color(0xFFFDE047)),
+                              icon: const Icon(Icons.account_balance, size: 19, color: Color(0xFFFDE047)),
                               label: const Text(
                                 '🏛️ صانع ترويسة الوزارة الاحترافي (توليد واعتماد)',
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.bold,
-                                  color: Colors.white,
-                                ),
+                                style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Colors.white),
                               ),
                               style: ElevatedButton.styleFrom(
                                 backgroundColor: const Color(0xFF1D4ED8),
-                                padding: const EdgeInsets.symmetric(
-                                    vertical: 12, horizontal: 12),
+                                padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 12),
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(10),
-                                  side: const BorderSide(
-                                      color: Color(0xFF60A5FA), width: 1),
+                                  side: const BorderSide(color: Color(0xFF60A5FA), width: 1),
                                 ),
                               ),
                             ),
                           ),
                           const SizedBox(height: 10),
-                          // 1. زر لوغو الوزارة (يمين)
-
                           Row(
                             children: [
                               Expanded(
                                 child: ElevatedButton.icon(
                                   onPressed: () => _pickLogo(false),
                                   icon: Icon(
-                                    _ministryLogoBase64 != null
-                                        ? Icons.check_circle
-                                        : Icons.upload,
+                                    _ministryLogoBase64 != null ? Icons.check_circle : Icons.upload,
                                     size: 18,
                                     color: Colors.white,
                                   ),
                                   label: Text(
-                                    _ministryLogoBase64 != null
-                                        ? 'لوغو الوزارة (يمين)'
-                                        : 'رفع لوغو الوزارة (يمين)',
+                                    _ministryLogoBase64 != null ? 'لوغو الوزارة (يمين)' : 'رفع لوغو الوزارة (يمين)',
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.bold,
-                                      color: Colors.white,
-                                    ),
+                                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Colors.white),
                                   ),
                                   style: ElevatedButton.styleFrom(
-                                    backgroundColor: _ministryLogoBase64 != null
-                                        ? const Color(0xFF059669)
-                                        : Colors.blueGrey,
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 11,
-                                      horizontal: 12,
-                                    ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(10),
-                                    ),
+                                    backgroundColor: _ministryLogoBase64 != null ? const Color(0xFF059669) : Colors.blueGrey,
+                                    padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 12),
+                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                                   ),
                                 ),
                               ),
@@ -17751,11 +22128,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                   ),
                                   child: IconButton(
                                     onPressed: () => _deleteLogo(false),
-                                    icon: const Icon(
-                                      Icons.delete_forever,
-                                      color: Colors.redAccent,
-                                      size: 22,
-                                    ),
+                                    icon: const Icon(Icons.delete_forever, color: Colors.redAccent, size: 22),
                                     tooltip: 'حذف لوغو الوزارة',
                                   ),
                                 ),
@@ -17763,42 +22136,26 @@ class _SettingsPageState extends State<SettingsPage> {
                             ],
                           ),
                           const SizedBox(height: 10),
-                          // 2. زر لوغو المؤسسة (يسار)
                           Row(
                             children: [
                               Expanded(
                                 child: ElevatedButton.icon(
                                   onPressed: () => _pickLogo(true),
                                   icon: Icon(
-                                    _schoolLogoBase64 != null
-                                        ? Icons.check_circle
-                                        : Icons.upload,
+                                    _schoolLogoBase64 != null ? Icons.check_circle : Icons.upload,
                                     size: 18,
                                     color: Colors.white,
                                   ),
                                   label: Text(
-                                    _schoolLogoBase64 != null
-                                        ? 'لوغو المؤسسة (يسار)'
-                                        : 'رفع لوغو المؤسسة (يسار)',
+                                    _schoolLogoBase64 != null ? 'لوغو المؤسسة (يسار)' : 'رفع لوغو المؤسسة (يسار)',
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.bold,
-                                      color: Colors.white,
-                                    ),
+                                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Colors.white),
                                   ),
                                   style: ElevatedButton.styleFrom(
-                                    backgroundColor: _schoolLogoBase64 != null
-                                        ? const Color(0xFF059669)
-                                        : Colors.blueGrey,
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 11,
-                                      horizontal: 12,
-                                    ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(10),
-                                    ),
+                                    backgroundColor: _schoolLogoBase64 != null ? const Color(0xFF059669) : Colors.blueGrey,
+                                    padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 12),
+                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                                   ),
                                 ),
                               ),
@@ -17811,11 +22168,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                   ),
                                   child: IconButton(
                                     onPressed: () => _deleteLogo(true),
-                                    icon: const Icon(
-                                      Icons.delete_forever,
-                                      color: Colors.redAccent,
-                                      size: 22,
-                                    ),
+                                    icon: const Icon(Icons.delete_forever, color: Colors.redAccent, size: 22),
                                     tooltip: 'حذف لوغو المؤسسة',
                                   ),
                                 ),
@@ -17832,11 +22185,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
               if (_isMasterDevice) ...[
                 StreamBuilder<QuerySnapshot>(
-                  stream: FirebaseFirestore.instance
-                      .collection('schools')
-                      .doc(_schoolCode)
-                      .collection('devices')
-                      .snapshots(),
+                  stream: FirebaseFirestore.instance.collection('schools').doc(_schoolCode).collection('devices').snapshots(),
                   builder: (context, snapshot) {
                     int activeCount = 0;
                     if (snapshot.hasData) {
@@ -17845,14 +22194,12 @@ class _SettingsPageState extends State<SettingsPage> {
                           .length;
                     }
                     return Card(
-                      color: const Color(0xFF1F2937),
+                      color: AppThemeHelper.surface(context),
                       child: ListTile(
                         leading: const Icon(Icons.people, color: Color(0xFF3B82F6)),
-                        title: const Text('الأعضاء المشتركين والأجهزة',
-                            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-                        subtitle: Text('الأعضاء المفعّلون حالياً: ($activeCount هاتف مفعل)',
-                            style: const TextStyle(color: Color(0xFF93C5FD), fontSize: 12)),
-                        trailing: const Icon(Icons.arrow_forward_ios, size: 16, color: Colors.white54),
+                        title: Text('الأعضاء المشتركين والأجهزة', style: TextStyle(color: AppThemeHelper.textPrimary(context), fontWeight: FontWeight.bold)),
+                        subtitle: Text('الأعضاء المفعّلون حالياً: ($activeCount هاتف مفعل)', style: TextStyle(color: AppThemeHelper.accentSubLink(context), fontSize: 12)),
+                        trailing: Icon(Icons.arrow_forward_ios, size: 16, color: AppThemeHelper.textSecondary(context)),
                         onTap: () => _showActiveDevicesListDialog(context),
                       ),
                     );
@@ -17860,29 +22207,22 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 const SizedBox(height: 10),
                 StreamBuilder<QuerySnapshot>(
-                  stream: FirebaseFirestore.instance
-                      .collection('schools')
-                      .doc(_schoolCode)
-                      .collection('devices')
-                      .where('status', isEqualTo: 'pending')
-                      .snapshots(),
+                  stream: FirebaseFirestore.instance.collection('schools').doc(_schoolCode).collection('devices').where('status', isEqualTo: 'pending').snapshots(),
                   builder: (context, snapshot) {
                     int pendingCount = (snapshot.hasData) ? snapshot.data!.docs.length : 0;
                     return Card(
-                      color: const Color(0xFF1F2937),
+                      color: AppThemeHelper.surface(context),
                       child: ListTile(
                         leading: Icon(Icons.devices, color: pendingCount > 0 ? Colors.orange : Colors.grey),
-                        title: const Text('طلبات الأجهزة الجديدة',
-                            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                        title: Text('طلبات الأجهزة الجديدة', style: TextStyle(color: AppThemeHelper.textPrimary(context), fontWeight: FontWeight.bold)),
                         subtitle: Text(
-                          pendingCount > 0
-                              ? '⚠️ توجد طلبات معلقة بانتظار موافقتك ($pendingCount)'
-                              : 'لا توجد طلبات معلقة حالياً',
+                          pendingCount > 0 ? '⚠️ توجد طلبات معلقة بانتظار موافقتك ($pendingCount)' : 'لا توجد طلبات معلقة حالياً',
                           style: TextStyle(
-                              color: pendingCount > 0 ? const Color(0xFFFDE047) : Colors.white70,
-                              fontSize: 12),
+                            color: pendingCount > 0 ? AppThemeHelper.accentTitle(context) : AppThemeHelper.textSecondary(context),
+                            fontSize: 12,
+                          ),
                         ),
-                        trailing: const Icon(Icons.arrow_forward_ios, size: 16, color: Colors.white54),
+                        trailing: Icon(Icons.arrow_forward_ios, size: 16, color: AppThemeHelper.textSecondary(context)),
                         onTap: () => _showPendingDevicesDialog(context),
                       ),
                     );
@@ -17890,14 +22230,12 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 const SizedBox(height: 10),
                 Card(
-                  color: const Color(0xFF1F2937),
+                  color: AppThemeHelper.surface(context),
                   child: ListTile(
                     leading: const Icon(Icons.lock_reset, color: Color(0xFFEF4444)),
-                    title: const Text('الرقم السري لمسح بيانات المؤسسة',
-                        style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-                    subtitle: const Text('تعيين أو تغيير رمز الحماية الخاص بالزر الأحمر في مركز الاستيراد',
-                        style: TextStyle(color: Colors.white70, fontSize: 12)),
-                    trailing: const Icon(Icons.arrow_forward_ios, size: 16, color: Colors.white54),
+                    title: Text('الرقم السري لمسح بيانات المؤسسة', style: TextStyle(color: AppThemeHelper.textPrimary(context), fontWeight: FontWeight.bold)),
+                    subtitle: Text('تعيين أو تغيير رمز الحماية الخاص بالزر الأحمر في مركز الاستيراد', style: TextStyle(color: AppThemeHelper.textSecondary(context), fontSize: 12)),
+                    trailing: Icon(Icons.arrow_forward_ios, size: 16, color: AppThemeHelper.textSecondary(context)),
                     onTap: () => _showDeletePinDialog(context),
                   ),
                 ),
@@ -17907,29 +22245,27 @@ class _SettingsPageState extends State<SettingsPage> {
                 valueListenable: CloudAiService.statusNotifier,
                 builder: (context, aiStatus, _) {
                   return Card(
-                    color: const Color(0xFF1F2937),
+                    color: AppThemeHelper.surface(context),
                     child: ListTile(
-                      leading: const Icon(Icons.auto_awesome, color: Color(0xFF34D399)),
+                      leading: const Icon(Icons.auto_awesome, color: Color(0xFF10B981)),
                       title: Text(
                         aiStatus.enabled
                             ? 'الذكاء الاصطناعي السحابي: متصل وتلقائي ✅'
                             : 'الذكاء الاصطناعي السحابي: متوقف حالياً',
-                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13.5),
+                        style: TextStyle(color: AppThemeHelper.textPrimary(context), fontWeight: FontWeight.bold, fontSize: 13.5),
                       ),
                       subtitle: Text(
                         'النموذج النشط: ${aiStatus.activeModel} • نظام Zero-Touch (تناوب تلقائي)',
-                        style: const TextStyle(color: Color(0xFF93C5FD), fontSize: 11.5),
+                        style: TextStyle(color: AppThemeHelper.accentSubLink(context), fontSize: 11.5),
                       ),
                       trailing: IconButton(
                         tooltip: 'تحديث المزامنة من السحابة',
-                        icon: const Icon(Icons.sync, color: Color(0xFF38BDF8)),
+                        icon: Icon(Icons.sync, color: AppThemeHelper.accentLink(context)),
                         onPressed: () async {
                           final ok = await CloudAiService.refreshSync();
                           if (context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                              content: Text(ok
-                                  ? '✅ تم تحديث إعدادات الذكاء الاصطناعي السحابي'
-                                  : '⚠️ تعذر الاتصال بالسحابة مؤقتاً'),
+                              content: Text(ok ? '✅ تم تحديث إعدادات الذكاء الاصطناعي السحابي' : '⚠️ تعذر الاتصال بالسحابة مؤقتاً'),
                               backgroundColor: ok ? Colors.green : Colors.orange,
                             ));
                           }
@@ -17940,22 +22276,75 @@ class _SettingsPageState extends State<SettingsPage> {
                 },
               ),
               const SizedBox(height: 10),
+
+              // التجهيز التلقائي في الخلفية
+              Card(
+                color: AppThemeHelper.surface(context),
+                child: Column(
+                  children: [
+                    SwitchListTile(
+                      secondary: const Icon(Icons.bolt, color: Color(0xFF10B981)),
+                      title: Text(
+                        'التجهيز التلقائي للوثائق في الخلفية',
+                        style: TextStyle(color: AppThemeHelper.textPrimary(context), fontWeight: FontWeight.bold, fontSize: 13.5),
+                      ),
+                      subtitle: Text(
+                        (!kIsWeb && Platform.isWindows)
+                            ? 'تحضير أوراق الغياب والقوالب تلقائياً عند التشغيل وإقلاع Windows'
+                            : 'تحضير القوالب وأوراق الغياب في الخلفية لسرعة فورية دون تجميد',
+                        style: TextStyle(color: AppThemeHelper.textSecondary(context), fontSize: 11.5),
+                      ),
+                      value: _autoPrewarmEnabled,
+                      onChanged: (val) async {
+                        setState(() => _autoPrewarmEnabled = val);
+                        await DocumentPrewarmService.setAutoPrewarmEnabled(val);
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                            content: Text(val ? '✅ تم تفعيل التجهيز التلقائي في الخلفية' : '⏸️ تم إيقاف التجهيز التلقائي'),
+                            backgroundColor: val ? Colors.green : Colors.orange,
+                          ));
+                        }
+                      },
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          TextButton.icon(
+                            onPressed: () {
+                              DocumentPrewarmService.schedulePrewarm(force: true);
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text('⚡ جاري تحديث القوالب المجهزة في الخلفية...'), backgroundColor: Color(0xFF0D9488)),
+                              );
+                            },
+                            icon: const Icon(Icons.refresh, size: 16),
+                            label: const Text('تحديث القوالب الجاهزة الآن', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+
               ValueListenableBuilder<ThemeMode>(
                 valueListenable: ThemeModeService.themeModeNotifier,
                 builder: (context, mode, _) {
                   final isLight = mode == ThemeMode.light;
                   return Card(
-                    color: const Color(0xFF1F2937),
+                    color: AppThemeHelper.surface(context),
                     child: SwitchListTile(
                       secondary: Icon(
                         isLight ? Icons.light_mode : Icons.dark_mode,
-                        color: const Color(0xFFFDE047),
+                        color: AppThemeHelper.accentTitle(context),
                       ),
-                      title: const Text('مظهر التطبيق (ليلي / فاتح)',
-                          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                      title: Text('مظهر التطبيق (ليلي / فاتح)',
+                          style: TextStyle(color: AppThemeHelper.textPrimary(context), fontWeight: FontWeight.bold)),
                       subtitle: Text(
                         isLight ? 'الوضع الفاتح مفعّل حالياً' : 'الوضع الليلي مفعّل حالياً',
-                        style: const TextStyle(color: Colors.white70, fontSize: 12),
+                        style: TextStyle(color: AppThemeHelper.textSecondary(context), fontSize: 12),
                       ),
                       value: isLight,
                       onChanged: (val) => ThemeModeService.setMode(val ? ThemeMode.light : ThemeMode.dark),
@@ -17964,12 +22353,12 @@ class _SettingsPageState extends State<SettingsPage> {
                 },
               ),
               const SizedBox(height: 10),
-              const Center(
+              Center(
                 child: Padding(
-                  padding: EdgeInsets.symmetric(vertical: 8),
+                  padding: const EdgeInsets.symmetric(vertical: 8),
                   child: Text(
-                    'التدبير الإداري — الإصدار v2.0.0',
-                    style: TextStyle(color: Colors.grey, fontSize: 12),
+                    'التدبير الإداري - الإصدار v${GitHubInAppUpdater.currentVersion}',
+                    style: TextStyle(color: AppThemeHelper.textSecondary(context), fontSize: 12),
                   ),
                 ),
               ),
@@ -19971,6 +24360,7 @@ class WeeklyAbsenceBridgeService {
     required String action,
     String templateType = 'standard',
     required String outputPdfPath,
+    List<String> suspendedNames = const [],
   }) async {
     final Set<String> targetSet =
     selectedClasses.map((c) => c.trim().toUpperCase()).toSet();
@@ -19999,11 +24389,13 @@ class WeeklyAbsenceBridgeService {
         : const [];
 
     final allClassesCount = globalStudentsData.map((s) => (s['class'] ?? '').toString().trim()).where((c) => c.isNotEmpty).toSet().length;
-    if (selectedClasses.length == allClassesCount && allClassesCount > 0) {
-      if (await DocumentPrewarmService.tryCopyPrewarmedPdf(cacheKey: 'weekly_${templateType}_$startDateStr', targetOutputPath: outputPdfPath)) return;
-    } else if (selectedClasses.length == 1) {
-      final safeCls = selectedClasses.first.replaceAll(RegExp(r'[\\/*?:"<>|\s]+'), '_');
-      if (await DocumentPrewarmService.tryCopyPrewarmedPdf(cacheKey: 'weekly_${templateType}_${startDateStr}_$safeCls', targetOutputPath: outputPdfPath)) return;
+    if (suspendedNames.isEmpty) {
+      if (selectedClasses.length == allClassesCount && allClassesCount > 0) {
+        if (await DocumentPrewarmService.tryCopyPrewarmedPdf(cacheKey: 'weekly_${templateType}_$startDateStr', targetOutputPath: outputPdfPath)) return;
+      } else if (selectedClasses.length == 1) {
+        final safeCls = selectedClasses.first.replaceAll(RegExp(r'[\\/*?:"<>|\s]+'), '_');
+        if (await DocumentPrewarmService.tryCopyPrewarmedPdf(cacheKey: 'weekly_${templateType}_${startDateStr}_$safeCls', targetOutputPath: outputPdfPath)) return;
+      }
     }
 
     if (kIsWeb || !Platform.isWindows) {
@@ -20019,6 +24411,7 @@ class WeeklyAbsenceBridgeService {
           'selected_classes': selectedClasses,
           'students': filteredStudents,
           'timetable': filteredTimetable,
+          'suspended_names': suspendedNames,
         },
       );
       return;
@@ -20033,6 +24426,7 @@ class WeeklyAbsenceBridgeService {
         "selected_classes": selectedClasses,
         "students": filteredStudents,
         "timetable": filteredTimetable,
+        "suspended_names": suspendedNames,
       },
     );
   }
@@ -20195,13 +24589,13 @@ static const Set<String> _femaleNamesSet = {
 'راضية', 'سليمة', 'حسناء', 'نهى', 'ندى', 'ريم', 'لينا', 'سيرين', 'وصال', 'منال',
 };
 
-static bool _detectIsFemale(String genderStr, String fullName) {
-final g = genderStr.trim().toUpperCase();
-if (g == 'F' || g == 'FEMALE' || g == 'أنثى' || g == 'انثى' || g == 'ف') return true;
-if (g == 'M' || g == 'MALE' || g == 'ذكر' || g == 'ذ') return false;
-if (fullName.contains('بنت')) return true;
-return fullName.trim().split(RegExp(r'\s+')).any((p) => _femaleNamesSet.contains(p));
-}
+  static bool _detectIsFemale(String genderStr, String fullName) {
+    final g = genderStr.trim().toUpperCase();
+    if (g == 'F' || g == 'FEMALE' || g == 'FEMININ' || g == 'FÉMININ' || g == 'أنثى' || g == 'انثى' || g == 'إناث' || g == 'اناث' || g == 'ف') return true;
+    if (g == 'M' || g == 'MALE' || g == 'MASCULIN' || g == 'ذكر' || g == 'ذكور' || g == 'ذ') return false;
+    if (fullName.contains('بنت')) return true;
+    return fullName.trim().split(RegExp(r'\s+')).any((p) => _femaleNamesSet.contains(p));
+  }
 
   static String _getLevelFromCode(String code) {
     if (code.trim().isEmpty) return '';
@@ -20542,7 +24936,7 @@ return {
 'is_female': isFemale,
 'dob': dob,
 'parent_name': pick(['parent_name', 'tuteur_name', 'nom_tuteur', 'اسم الولي']),
-'cin': pick(['cin', 'tuteur_cin', 'cin_tuteur', 'رقم البطاقة']),
+  'cin': pick(['cin', 'tuteur_cin', 'cin_tuteur', 'ر.ب.و', 'ر.ب.ت.و', 'رقم البطاقة']),
 'address': pick(['address', 'adresse', 'tuteur_address', 'عنوان السكن', 'العنوان']),
 'phone': phones.join(' / '),
 'student_code': pick(['massar_pass_eleve', 'student_code', 'code_eleve', 'student_password', 'password', 'code_secret']),
@@ -20682,6 +25076,10 @@ child: pw.Text('خاتم وتوقيع الحارس العام للخارجية:'
     final classes = (extraData['selected_classes'] as List?)?.map((e) => e.toString()).toList() ?? [];
     final bool isCustomMode = (extraData['template_type'] ?? 'standard').toString() == 'custom';
     final startStr = (extraData['start_date'] ?? noticeDate).toString();
+    final Set<String> suspendedSet = ((extraData['suspended_names'] as List?) ?? const [])
+        .map((e) => e.toString().trim().toLowerCase())
+        .where((s) => s.isNotEmpty)
+        .toSet();
     DateTime startDt = now;
     try {
       final p = startStr.replaceAll('/', '-').split('-');
@@ -20772,7 +25170,7 @@ child: pw.Text('خاتم وتوقيع الحارس العام للخارجية:'
   if (l > maxLen) maxLen = l;
   }
   final double nameColW = (maxLen * 3.8).clamp(85.0, 145.0);
-  final double rowH = (435.0 / (rowsList.length + 4)).clamp(9.0, 14.0);
+      final double rowH = (405.0 / (rowsList.length + 4)).clamp(8.0, 13.0);
 
   // بناء أعمدة الجدول من اليمين إلى اليسار ثم قلبها لتظهر RTL داخل pw.Table
   final List<double> rtlWidths = [15.0, nameColW];
@@ -20877,13 +25275,16 @@ child: pw.Text('خاتم وتوقيع الحارس العام للخارجية:'
 
   // 2. صفوف التلاميذ
   final List<pw.TableRow> studentTableRows = [];
-  for (int rIdx = 0; rIdx < rowsList.length; rIdx++) {
-  final stName = (rowsList[rIdx]['name'] ?? '').toString();
-  final numStr = stName.isNotEmpty ? '${rIdx + 1}' : '';
-  final List<pw.Widget> rowRtl = [
-  cellBox(numStr, h: rowH, bold: true, fs: 7.5),
-  cellBox(stName, h: rowH, fs: 7.8, align: pw.Alignment.centerRight),
-  ];
+      for (int rIdx = 0; rIdx < rowsList.length; rIdx++) {
+        final stName = (rowsList[rIdx]['name'] ?? '').toString();
+        final isSusp = stName.isNotEmpty && suspendedSet.contains(stName.trim().toLowerCase());
+        final PdfColor? suspBg = isSusp ? PdfColor.fromInt(0xFFE5E7EB) : null;
+        final numStr = stName.isNotEmpty ? '${rIdx + 1}' : '';
+        final retDisplay = isSusp ? '$numStr*' : numStr;
+        final List<pw.Widget> rowRtl = [
+          cellBox(retDisplay, h: rowH, bold: true, fs: isSusp ? 6.8 : 7.5, bg: suspBg),
+          cellBox(stName, h: rowH, bold: isSusp, fs: 7.8, bg: suspBg, align: pw.Alignment.centerRight),
+        ];
   for (int dIdx = 0; dIdx < activeDays.length; dIdx++) {
   final dAr = activeDays[dIdx];
   final slots = activeSlotsPerDay[dAr]!;
@@ -20999,7 +25400,22 @@ child: pw.Text('خاتم وتوقيع الحارس العام للخارجية:'
         pw.TableRow(children: adminRtl.reversed.toList()),
       ],
     ),
-
+    pw.SizedBox(height: 3),
+    pw.Container(
+      width: double.infinity,
+      padding: const pw.EdgeInsets.only(top: 2),
+      decoration: const pw.BoxDecoration(
+        border: pw.Border(top: pw.BorderSide(color: PdfColors.grey700, width: 0.6)),
+      ),
+      child: pw.Text(
+        'ملاحظة هامة: التلاميذ المشار إليهم أعلاه، موضوع مسطرة تتبع إداري وتربوي جارية (مواظبة / سلوك / تسوية وضعية)؛ يُمنع السماح لهم بولوج القسم إلا بعد الإدلاء ببطاقة الدخول المؤشر عليها من الإدارة. كما نُذكّر بأن جميع التقارير وساعات التغيب والملاحظات المسجلة تُضمَّن رسمياً وبصفة دائمة في الملف المدرسي للتلميذ، وتُحال على مجلس القسم لترتيب كافة الآثار التربوية والتقويمية والتأديبية الجاري بها العمل طبقاً للنظام الداخلي والمذكرات الوزارية المنظمة.',
+        style: pw.TextStyle(
+          fontSize: rowsList.length <= 28 ? 6.4 : (rowsList.length <= 36 ? 5.8 : 5.2),
+          fontWeight: pw.FontWeight.bold,
+        ),
+        textAlign: pw.TextAlign.justify,
+      ),
+    ),
   ],
   ),
   ),
@@ -21088,13 +25504,13 @@ pw.Expanded(child: pw.Text(txt, style: const pw.TextStyle(fontSize: 7.7))),
 )).toList())).toList(),
 ),
 pw.SizedBox(height: 3),
-pw.Text('أخرى (تفاصيل إضافية):', style: pw.TextStyle(fontSize: 8.8, fontWeight: pw.FontWeight.bold)),
-pw.Expanded(
-child: pw.Column(
-mainAxisAlignment: pw.MainAxisAlignment.spaceEvenly,
-children: List.generate(10, (_) => _pdfDottedLine(height: 10)),
-),
-),
+  pw.Text('أخرى (تفاصيل إضافية):', style: pw.TextStyle(fontSize: 8.8, fontWeight: pw.FontWeight.bold)),
+  pw.Expanded(
+    child: pw.Column(
+      mainAxisAlignment: pw.MainAxisAlignment.spaceEvenly,
+      children: List.generate(8, (_) => _pdfDottedLine(height: 10)),
+    ),
+  ),
 pw.Text('الإجراء المقترح:', style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
 pw.Row(children: [
 _pdfChk(size: 7.5), pw.Text('توجيه إنذار شفهي.  ', style: pw.TextStyle(fontSize: 7.8, fontWeight: pw.FontWeight.bold)),
@@ -21113,10 +25529,10 @@ pw.Text('حرر في $cityName بتاريخ : $dDisp $timePart', style: pw.TextS
 pw.SizedBox(height: 12),
 pw.Text('ختم وتوقيع الحارس العام', style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
 ]),
-pw.Text('توقيع الأستاذ(ة)', style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
+  pw.Text('توقيع الأستاذ(ة)', style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
 ],
 ),
-pw.SizedBox(height: 18),
+  pw.SizedBox(height: 57),
 ],
 );
 }
@@ -21300,8 +25716,8 @@ final double rowH = useTwoCols ? (640 / rowsCount).clamp(11.0, 17.0) : (640 / ro
 final double fSize = useTwoCols ? 7.2 : (n <= 20 ? 9.5 : 8.5);
 
 pdf.addPage(pw.Page(
-pageFormat: PdfPageFormat.a4,
-margin: const pw.EdgeInsets.fromLTRB(18, 12, 18, 18),
+  pageFormat: PdfPageFormat.a4,
+  margin: const pw.EdgeInsets.fromLTRB(18, 12, 18, 57),
 build: (_) => pw.Directionality(
 textDirection: pw.TextDirection.rtl,
 child: pw.Column(
@@ -21429,8 +25845,8 @@ pw.Padding(padding: const pw.EdgeInsets.only(right: 190), child: pw.Text('مع �
 pw.SizedBox(height: 8),
 pw.Padding(padding: const pw.EdgeInsets.only(right: 190), child: pw.Text('حرر ب$cityName بتاريخ : $noticeDate على الساعة $currentTimeStr', style: pw.TextStyle(fontSize: 11.5, fontWeight: pw.FontWeight.bold))),
 pw.SizedBox(height: 10),
-pw.Padding(padding: const pw.EdgeInsets.only(right: 290), child: pw.Text('الخاتم والتوقيع', style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold))),
-pw.SizedBox(height: 46),
+  pw.Padding(padding: const pw.EdgeInsets.only(right: 290), child: pw.Text('الخاتم والتوقيع', style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold))),
+  pw.SizedBox(height: 57),
 pw.Container(
 width: double.infinity,
 height: 155,
@@ -21454,38 +25870,36 @@ child: pw.Text('إطار خاص بالمستشفى', style: pw.TextStyle(fontSiz
 else if (actionType == 'absence_notice' || actionType == 'non_attendance_notice') {
 final bannerTitle = actionType == 'absence_notice' ? 'إشعار بالغياب' : 'إشعار بعدم الالتحاق';
 final items = (isBlank || enrichedStudents.isEmpty) ? [null] : enrichedStudents;
-  for (final rawSt in items) {
-  final b = isBlank || rawSt == null;
+for (final rawSt in items) {
+  final bool hasSt = rawSt != null;
   final Map<String, dynamic> st = rawSt ?? const {};
+  final isF = hasSt && st['is_female'] == true;
+  final sWord = !hasSt ? 'التلميذ(ة)' : (isF ? 'التلميذة' : 'التلميذ');
+  final sName = !hasSt ? eqDots : (st['name'].toString().isNotEmpty ? st['name'].toString() : eqDots);
+  final sCls = !hasSt ? eqDots : (st['class'].toString().isNotEmpty ? st['class'].toString() : eqDots);
+  final sMassar = !hasSt ? eqDots : (st['massar'].toString().isNotEmpty ? st['massar'].toString() : eqDots);
+  final pName = (!hasSt || isBlank) ? eqDots : (st['parent_name'].toString().isNotEmpty ? st['parent_name'].toString() : eqDots);
+  final cin = (!hasSt || isBlank) ? eqDots : (st['cin'].toString().isNotEmpty ? st['cin'].toString() : eqDots);
+  final addr = (!hasSt || isBlank) ? eqDots : (st['address'].toString().isNotEmpty ? st['address'].toString() : eqDots);
+  final ph = (!hasSt || isBlank) ? eqDots : (st['phone'].toString().isNotEmpty ? st['phone'].toString() : eqDots);
 
-final isF = !b && st['is_female'] == true;
-final sWord = b ? 'التلميذ(ة)' : (isF ? 'التلميذة' : 'التلميذ');
-final sName = b ? eqDots : (st['name'].toString().isNotEmpty ? st['name'].toString() : eqDots);
-final sCls = b ? eqDots : (st['class'].toString().isNotEmpty ? st['class'].toString() : eqDots);
-final sMassar = b ? eqDots : (st['massar'].toString().isNotEmpty ? st['massar'].toString() : eqDots);
-final pName = b ? eqDots : (st['parent_name'].toString().isNotEmpty ? st['parent_name'].toString() : eqDots);
-final cin = b ? eqDots : (st['cin'].toString().isNotEmpty ? st['cin'].toString() : eqDots);
-final addr = b ? eqDots : (st['address'].toString().isNotEmpty ? st['address'].toString() : eqDots);
-final ph = b ? eqDots : (st['phone'].toString().isNotEmpty ? st['phone'].toString() : eqDots);
-
-String body;
-if (actionType == 'absence_notice') {
-body = b
+  String body;
+  if (actionType == 'absence_notice') {
+    body = !hasSt
 ? 'يؤسف إدارة المؤسسة إخباركم أن ابنكم/ابنتكم يتغيب كثيراً من دون الإدلاء بأي مبرر قانوني. وعليه، نلتمس منكم اصطحابه(ا) للمؤسسة في أقرب وقت، مصحوبين بهذا الإشعار، وفي حالة عدم حضوركم سيتم توقيفه(ا) وبدء إجراءات التشطيب عليه(ا) من اللوائح وفق المسطرة الإدارية الجاري بها العمل.'
 : (isF
 ? 'يؤسف إدارة المؤسسة إخباركم أن ابنتكم تتغيب كثيراً من دون الإدلاء بأي مبرر قانوني. وعليه، نلتمس منكم اصطحابها للمؤسسة في أقرب وقت، مصحوبين بهذا الإشعار، وفي حالة عدم حضوركم سيتم توقيفها وبدء إجراءات التشطيب عليها من اللوائح وفق المسطرة الإدارية الجاري بها العمل.'
 : 'يؤسف إدارة المؤسسة إخباركم أن ابنكم يتغيب كثيراً من دون الإدلاء بأي مبرر قانوني. وعليه، نلتمس منكم اصطحابه للمؤسسة في أقرب وقت، مصحوبين بهذا الإشعار، وفي حالة عدم حضوركم سيتم توقيفه وبدء إجراءات التشطيب عليه من اللوائح وفق المسطرة الإدارية الجاري بها العمل.');
-} else {
-body = b
-? 'يؤسف إدارة المؤسسة إخباركم أن ابنكم/ابنتكم لم يلتحق(ت) بالدراسة منذ بداية الموسم الحالي $schoolYear. لذا، يتوجب عليكم اصطحابه(ا) للمؤسسة في أقرب وقت، مصحوبين بهذا الإشعار، وفي حالة عدم التحاقه(ا) خلال الأجل القانوني، فسيتم التشطيب عليه(ا) من اللوائح وفق المسطرة الإدارية الجاري بها العمل.'
-: (isF
+  } else {
+    body = !hasSt
+        ? 'يؤسف إدارة المؤسسة إخباركم أن ابنكم/ابنتكم لم يلتحق(ت) بالدراسة منذ بداية الموسم الحالي $schoolYear. لذا، يتوجب عليكم اصطحابه(ا) للمؤسسة في أقرب وقت، مصحوبين بهذا الإشعار، وفي حالة عدم التحاقه(ا) خلال الأجل القانوني، فسيتم التشطيب عليه(ا) من اللوائح وفق المسطرة الإدارية الجاري بها العمل.': (isF
 ? 'يؤسف إدارة المؤسسة إخباركم أن ابنتكم لم تلتحق بالدراسة منذ بداية الموسم الحالي $schoolYear. لذا، يتوجب عليكم اصطحابها للمؤسسة في أقرب وقت، مصحوبين بهذا الإشعار، وفي حالة عدم التحاقها خلال الأجل القانوني، فسيتم التشطيب عليها من اللوائح وفق المسطرة الإدارية الجاري بها العمل.'
 : 'يؤسف إدارة المؤسسة إخباركم أن ابنكم لم يلتحق بالدراسة منذ بداية الموسم الحالي $schoolYear. لذا، يتوجب عليكم اصطحابه للمؤسسة في أقرب وقت، مصحوبين بهذا الإشعار، وفي حالة عدم التحاقه خلال الأجل القانوني، فسيتم التشطيب عليه من اللوائح وفق المسطرة الإدارية الجاري بها العمل.');
 }
 
 pdf.addPage(pw.Page(
-pageFormat: PdfPageFormat.a4,
-margin: const pw.EdgeInsets.fromLTRB(40, 18, 40, 34),
+  pageFormat: PdfPageFormat.a4,
+  margin: const pw.EdgeInsets.fromLTRB(40, 18, 40, 57),
 build: (_) => pw.Directionality(
 textDirection: pw.TextDirection.rtl,
 child: pw.Column(
@@ -21571,8 +25985,8 @@ final bodyBottom = actionType == 'interruption_notice'
 : 'قد تم التشطيب على ${b ? 'اسمه(ا)' : (isF ? 'اسمها' : 'اسمه')} من سجلات المؤسسة، بتاريخ : $secD. وذلك وفقا للمسطرة الإدارية الجاري بها العمل في شأن الانقطاع عن الدراسة.';
 
 pdf.addPage(pw.Page(
-pageFormat: PdfPageFormat.a4,
-margin: const pw.EdgeInsets.all(42),
+  pageFormat: PdfPageFormat.a4,
+  margin: const pw.EdgeInsets.fromLTRB(42, 34, 42, 57),
 build: (_) => pw.Directionality(
 textDirection: pw.TextDirection.rtl,
 child: pw.Column(
@@ -21582,7 +25996,7 @@ _buildStandardLogoHeader(imgMin, imgSch, maxH: 82, marginBottom: 14),
 banner(bannerTitle, fontSize: 17, vPad: 5, bottomMargin: 20),
 pw.Center(child: pw.Text('من مدير $schoolName', style: pw.TextStyle(fontSize: 13.5, fontWeight: pw.FontWeight.bold))),
 pw.SizedBox(height: 12),
-pw.Text('إلى السيد(ة) : ${b ? eqDots : (st['parent_name'].toString().isNotEmpty ? st['parent_name'] : eqDots)}', style: pw.TextStyle(fontSize: 13.5, fontWeight: pw.FontWeight.bold)),
+  pw.Text('إلى السيد(ة) : ${(b || isBlank) ? eqDots : (st['parent_name'].toString().isNotEmpty ? st['parent_name'] : eqDots)}', style: pw.TextStyle(fontSize: 13.5, fontWeight: pw.FontWeight.bold)),
 pw.SizedBox(height: 14),
 pw.Text('وبعد، يؤسفني أن أخبركم أن $childWord :', style: pw.TextStyle(fontSize: 13.5, fontWeight: pw.FontWeight.bold)),
 pw.SizedBox(height: 12),
@@ -21595,7 +26009,7 @@ children: [
 ['المستوى', b ? eqDots : (st['level'].toString().isNotEmpty ? st['level'] : eqDots), false],
 ['القسم', b ? eqDots : (st['class'].toString().isNotEmpty ? st['class'] : eqDots), true],
 ['السنة الدراسية', schoolYear, true],
-['رقم ولي الأمر', b ? eqDots : (st['phone'].toString().isNotEmpty ? st['phone'] : eqDots), true],
+['رقم ولي الأمر', (b || isBlank) ? eqDots : (st['phone'].toString().isNotEmpty ? st['phone'] : eqDots), true],
 ].map((r) => pw.TableRow(children: [
 pw.Padding(padding: const pw.EdgeInsets.symmetric(vertical: 3), child: pw.Text(r[0].toString(), style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold))),
 pw.Center(child: pw.Text(':', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold))),
@@ -21621,11 +26035,12 @@ pw.Align(alignment: pw.Alignment.centerLeft, child: pw.Padding(padding: const pw
 else if (actionType == 'ponctuality_notice' || actionType == 'good_behavior_notice') {
 final bannerTitle = actionType == 'ponctuality_notice' ? 'إلتزام بالمواظبة' : 'إلتزام بحسن السلوك';
 final items = (isBlank || enrichedStudents.isEmpty) ? [null] : enrichedStudents;
-  for (final rawSt in items) {
-  final b = isBlank || rawSt == null;
+for (final rawSt in items) {
+  final bool hasSt = rawSt != null;
+  final b = !hasSt;
   final Map<String, dynamic> st = rawSt ?? const {};
 
-final isF = !b && st['is_female'] == true;
+  final isF = hasSt && st['is_female'] == true;
 final sWord = b ? 'التلميذ(ة)' : (isF ? 'التلميذة' : 'التلميذ');
 final childW = b ? 'ابني/ابنتي' : (isF ? 'ابنتي' : 'ابني');
 final ha = b ? 'ه/ها' : (isF ? 'ها' : 'ه');
@@ -21655,8 +26070,8 @@ crossAxisAlignment: pw.CrossAxisAlignment.start,
 children: [
 _buildStandardLogoHeader(imgMin, imgSch, maxH: 88, marginBottom: 8),
 banner(bannerTitle, fontSize: 17, vPad: 5, bottomMargin: 16),
-pw.Text('أنا الموقع(ة) أسفله، السيد(ة) : ${b ? eqDots : (st['parent_name'].toString().isNotEmpty ? st['parent_name'] : eqDots)}', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
-pw.Row(children: [pw.Text('الحامل(ة) لرقم ب.ت.و : ', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)), _pdfLtr(b ? eqDots : (st['cin'].toString().isNotEmpty ? st['cin'].toString() : eqDots), style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold))]),
+  pw.Text('أنا الموقع(ة) أسفله، السيد(ة) : ${(b || isBlank) ? eqDots : (st['parent_name'].toString().isNotEmpty ? st['parent_name'] : eqDots)}', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
+  pw.Row(children: [pw.Text('الحامل(ة) لرقم ب.ت.و : ', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)), _pdfLtr((b || isBlank) ? eqDots : (st['cin'].toString().isNotEmpty ? st['cin'].toString() : eqDots), style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold))]),
 pw.Text('ولي أمر $sWord :', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
 pw.SizedBox(height: 8),
 pw.Center(
@@ -21668,7 +26083,7 @@ children: [
 ['المستوى', b ? eqDots : (st['level'].toString().isNotEmpty ? st['level'] : eqDots), false],
 ['القسم', b ? eqDots : (st['class'].toString().isNotEmpty ? st['class'] : eqDots), true],
 ['السنة الدراسية', schoolYear, true],
-['رقم هاتف الولي', b ? eqDots : (st['phone'].toString().isNotEmpty ? st['phone'] : eqDots), true],
+['رقم هاتف الولي', (b || isBlank) ? eqDots : (st['phone'].toString().isNotEmpty ? st['phone'] : eqDots), true],
 ].map((r) => pw.TableRow(children: [
 pw.Padding(padding: const pw.EdgeInsets.symmetric(vertical: 2), child: pw.Text(r[0].toString(), style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold))),
 pw.Center(child: pw.Text(':', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold))),
@@ -21776,27 +26191,26 @@ child: pw.Center(child: pw.Text(footerMsg, style: const pw.TextStyle(fontSize: 6
 }
 });
 }
-// 11. تقرير حول نقطة الصفر في المراقبة المستمرة
-else if (actionType == 'zero_grade_report') {
-final schoolLine = schoolName.contains(cityName) ? schoolName : '$schoolName - $cityName';
-final items = (isBlank || enrichedStudents.isEmpty) ? [null] : enrichedStudents;
-  for (final rawSt in items) {
-  final b = isBlank || rawSt == null;
-  final Map<String, dynamic> st = rawSt ?? const {};
+// 11. تقرير حول نقطة الصفر في المراقبة المستمرة (وثائق الأستاذ: بدون شعارات)
+  else if (actionType == 'zero_grade_report') {
+    final schoolLine = schoolName.contains(cityName) ? schoolName : '$schoolName - $cityName';
+    final items = (isBlank || enrichedStudents.isEmpty) ? [null] : enrichedStudents;
+    for (final rawSt in items) {
+      final b = isBlank || rawSt == null;
+      final Map<String, dynamic> st = rawSt ?? const {};
 
-final effCls = b ? '' : (st['class'].toString().isNotEmpty ? st['class'].toString() : selectedClass);
-final subjFound = b ? '' : (_lookupSessionDart(timetableRows, effCls, teacherName, noticeDate)['subject'] ?? '');
-final sLbl = b ? 'للتلميذ(ة)' : (st['is_female'] == true ? 'للتلميذة' : 'للتلميذ');
+      final effCls = b ? '' : (st['class'].toString().isNotEmpty ? st['class'].toString() : selectedClass);
+      final subjFound = b ? '' : (_lookupSessionDart(timetableRows, effCls, teacherName, noticeDate)['subject'] ?? '');
+      final sLbl = b ? 'للتلميذ(ة)' : (st['is_female'] == true ? 'للتلميذة' : 'للتلميذ');
 
-pdf.addPage(pw.Page(
-pageFormat: PdfPageFormat.a4,
-margin: const pw.EdgeInsets.fromLTRB(40, 26, 40, 34),
-build: (_) => pw.Directionality(
-textDirection: pw.TextDirection.rtl,
-child: pw.Column(
-crossAxisAlignment: pw.CrossAxisAlignment.start,
-children: [
-_buildStandardLogoHeader(imgMin, imgSch, maxH: 72, marginBottom: 6),
+      pdf.addPage(pw.Page(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.fromLTRB(40, 26, 40, 58),
+        build: (_) => pw.Directionality(
+          textDirection: pw.TextDirection.rtl,
+          child: pw.Column(
+            crossAxisAlignment: pw.CrossAxisAlignment.start,
+            children: [
 pw.Center(child: pw.Text(schoolLine, style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold))),
 pw.SizedBox(height: 6),
 pw.Center(child: pw.Text('تقرير حول نقطة الصفر في المراقبة المستمرة برسم الموسم', style: pw.TextStyle(fontSize: 15, fontWeight: pw.FontWeight.bold, decoration: pw.TextDecoration.underline))),
@@ -21873,10 +26287,9 @@ pageFormat: PdfPageFormat.a4.landscape,
 margin: const pw.EdgeInsets.symmetric(horizontal: 20, vertical: 14),
 build: (_) => pw.Directionality(
 textDirection: pw.TextDirection.rtl,
-child: pw.Column(
-children: [
-_buildStandardLogoHeader(imgMin, imgSch, maxH: 58, marginBottom: 4),
-pw.Container(
+  child: pw.Column(
+    children: [
+      pw.Container(
 width: 440,
 margin: const pw.EdgeInsets.only(bottom: 8),
 padding: const pw.EdgeInsets.symmetric(vertical: 5, horizontal: 14),
@@ -22069,14 +26482,15 @@ columnWidths: colWidths,
 children: List.generate(rowsData.length, (i) {
 final st = Map<String, dynamic>.from(rowsData[i] as Map);
 final scores = (st['scores'] as List?)?.map((e) => e.toString()).toList() ?? [];
-final avgStr = (st['avg'] ?? '').toString();
+final filledScoresCount = scores.where((x) => x.trim().isNotEmpty).length;
+final avgStr = filledScoresCount > 1 ? (st['avg'] ?? '').toString() : '';
 return pw.TableRow(children: [
-pw.Container(height: rowH, alignment: pw.Alignment.center, child: pw.Text('${i + 1}', style: pw.TextStyle(fontSize: fSize))),
-pw.Container(height: rowH, alignment: pw.Alignment.centerRight, padding: const pw.EdgeInsets.only(right: 2.5), child: pw.Text((st['name'] ?? '').toString(), style: pw.TextStyle(fontSize: fSize))),
-if (hasAct) ...List.generate(6, (_) => pw.SizedBox(height: rowH)),
-...List.generate(numExams, (e) => pw.Container(height: rowH, alignment: pw.Alignment.center, child: _pdfLtr(e < scores.length ? scores[e] : '', style: pw.TextStyle(fontSize: fSize, fontWeight: pw.FontWeight.bold)))),
-pw.Container(height: rowH, alignment: pw.Alignment.center, child: _pdfLtr(avgStr, style: pw.TextStyle(fontSize: fSize, fontWeight: pw.FontWeight.bold))),
-pw.SizedBox(height: rowH),
+  pw.Container(height: rowH, alignment: pw.Alignment.center, child: pw.Text('${i + 1}', style: pw.TextStyle(fontSize: fSize))),
+  pw.Container(height: rowH, alignment: pw.Alignment.centerRight, padding: const pw.EdgeInsets.only(right: 6, left: 4), child: pw.Text((st['name'] ?? '').toString(), style: pw.TextStyle(fontSize: fSize))),
+  if (hasAct) ...List.generate(6, (_) => pw.SizedBox(height: rowH)),
+  ...List.generate(numExams, (e) => pw.Container(height: rowH, alignment: pw.Alignment.center, child: _pdfLtr(e < scores.length ? scores[e] : '', style: pw.TextStyle(fontSize: fSize, fontWeight: pw.FontWeight.bold)))),
+  pw.Container(height: rowH, alignment: pw.Alignment.center, child: _pdfLtr(avgStr, style: pw.TextStyle(fontSize: fSize, fontWeight: pw.FontWeight.bold))),
+  pw.SizedBox(height: rowH),
 ]);
 }),
 ),
@@ -22086,6 +26500,123 @@ pw.SizedBox(height: rowH),
 ));
 }
 }
+  // 13.ب لائحة الحاضرون (3 أعمدة: الاسم الكامل | المهمة فارغة دائماً | التوقيع — 20 صفاً)
+  else if (actionType == 'attendance_list_sheet') {
+    final String bannerTitle = (extraData['custom_list_title'] ?? docTitle).toString();
+    final int n = isBlank ? 0 : enrichedStudents.length;
+    final int totalRows = n > 20 ? n : 20;
+    final double rowH = totalRows <= 20 ? 27.5 : (540 / totalRows).clamp(16.0, 27.0);
+    pdf.addPage(pw.Page(
+      pageFormat: PdfPageFormat.a4,
+      margin: const pw.EdgeInsets.fromLTRB(24, 16, 24, 58),
+      build: (_) => pw.Directionality(
+        textDirection: pw.TextDirection.rtl,
+        child: pw.Column(
+          crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+          children: [
+            _buildStandardLogoHeader(imgMin, imgSch, maxH: 68, marginBottom: 4),
+            banner(bannerTitle, fontSize: 15, vPad: 4, bottomMargin: 6),
+            pw.Text('المؤسسة: $schoolName   |   الموسم الدراسي: $schoolYear', style: pw.TextStyle(fontSize: 10.5, fontWeight: pw.FontWeight.bold)),
+            pw.SizedBox(height: 6),
+            pw.Table(
+              border: pw.TableBorder.all(color: PdfColors.black, width: 1.0),
+              columnWidths: const {0: pw.FlexColumnWidth(45), 1: pw.FlexColumnWidth(30), 2: pw.FlexColumnWidth(25)},
+              children: [
+                pw.TableRow(
+                  decoration: pw.BoxDecoration(color: PdfColor.fromInt(0xFFDBEAFE)),
+                  children: ['الاسم الكامل', 'المهمة', 'التوقيع']
+                      .map((h) => pw.Container(height: 24, alignment: pw.Alignment.center, child: pw.Text(h, style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold))))
+                      .toList(),
+                ),
+                ...List.generate(totalRows, (i) {
+                  final nm = (!isBlank && i < n) ? enrichedStudents[i]['name'].toString() : '';
+                  return pw.TableRow(
+                    decoration: pw.BoxDecoration(color: i.isOdd ? PdfColor.fromInt(0xFFF9FAFB) : PdfColors.white),
+                    children: [
+                      pw.Container(height: rowH, alignment: pw.Alignment.centerRight, padding: const pw.EdgeInsets.symmetric(horizontal: 6), child: pw.Text(nm, style: pw.TextStyle(fontSize: 10.5, fontWeight: pw.FontWeight.bold))),
+                      pw.SizedBox(height: rowH),
+                      pw.SizedBox(height: rowH),
+                    ],
+                  );
+                }),
+              ],
+            ),
+            pw.SizedBox(height: 10),
+            pw.Align(
+              alignment: pw.Alignment.centerLeft,
+              child: pw.Text('توقيع وخاتم الإدارة', style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold)),
+            ),
+          ],
+        ),
+      ),
+    ));
+  }
+// 13.ج إقرار بالموافقة على الانقطاع عن الدراسة (بشعاري الوزارة والمؤسسة فقط بدون ترويسة نصية)
+  else if (actionType == 'dropout_parent_consent') {
+    final items = enrichedStudents.isEmpty ? [null] : enrichedStudents;
+    for (final rawSt in items) {
+      final bool hasSt = rawSt != null;
+      final Map<String, dynamic> st = rawSt ?? const {};
+      final bool isF = hasSt && st['is_female'] == true;
+      final sName = !hasSt ? eqDots : (st['name'].toString().isNotEmpty ? st['name'].toString() : eqDots);
+      final sMassar = !hasSt ? eqDots : (st['massar'].toString().isNotEmpty ? st['massar'].toString() : eqDots);
+      final sLevel = !hasSt ? eqDots : (st['level'].toString().isNotEmpty ? st['level'].toString() : eqDots);
+      final sClass = !hasSt ? eqDots : (st['class'].toString().isNotEmpty ? st['class'].toString() : eqDots);
+      final pName = (!hasSt || isBlank) ? eqDots : (st['parent_name'].toString().isNotEmpty ? st['parent_name'].toString() : eqDots);
+      final cin = (!hasSt || isBlank) ? eqDots : (st['cin'].toString().isNotEmpty ? st['cin'].toString() : eqDots);
+      final ph = (!hasSt || isBlank) ? eqDots : (st['phone'].toString().isNotEmpty ? st['phone'].toString() : eqDots);
+      final studentW = !hasSt ? 'التلميذ(ة)' : (isF ? 'التلميذة' : 'التلميذ');
+      final childW = !hasSt ? 'ابني/ابنتي' : (isF ? 'ابنتي' : 'ابني');
+      final verbW = !hasSt ? 'انقطع(ت)' : (isF ? 'انقطعت' : 'انقطع');
+
+      pdf.addPage(pw.Page(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.fromLTRB(38, 22, 38, 57),
+        build: (_) => pw.Directionality(
+          textDirection: pw.TextDirection.rtl,
+          child: pw.Column(
+            crossAxisAlignment: pw.CrossAxisAlignment.start,
+            children: [
+              _buildStandardLogoHeader(imgMin, imgSch, maxH: 86, marginBottom: 10),
+              banner('إقرار بالموافقة على الانقطاع عن الدراسة', fontSize: 16, vPad: 5, bottomMargin: 16),
+              pw.Text('أنا الموقع(ة) أسفله السيد(ة): $pName', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)),
+              pw.Row(children: [pw.Text('رقم بطاقة التعريف الوطنية: ', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)), _pdfLtr(cin, style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold))]),
+              pw.Text('بصفتي ولي أمر $studentW: $sName', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)), pw.Row(children: [pw.Text('رقم الهاتف المحمول: ', style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold)), _pdfLtr(ph, style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold))]),
+              pw.SizedBox(height: 14),
+              pw.Table(
+                border: pw.TableBorder.all(color: PdfColors.black, width: 1.0),
+                columnWidths: const {0: pw.FlexColumnWidth(35), 1: pw.FlexColumnWidth(65)},
+                children: [
+                  ['الاسم الكامل', sName, false],
+                  ['الرقم الوطني (مسار)', sMassar, true],
+                  ['المستوى والقسم', '$sLevel — $sClass', false],
+                  ['السنة الدراسية', schoolYear, true],
+                ].map((r) => pw.TableRow(children: [
+                  pw.Container(color: PdfColor.fromInt(0xFFF3F4F6), padding: const pw.EdgeInsets.all(6), child: pw.Text(r[0].toString(), style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold))),
+                  pw.Padding(padding: const pw.EdgeInsets.all(6), child: r[2] == true ? _pdfLtr(r[1].toString(), style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold)) : pw.Text(r[1].toString(), style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold))),
+                ])).toList(),
+              ),
+              pw.SizedBox(height: 18),
+              pw.Text('أقر أن $childW قد $verbW عن الدراسة عن رغبة،\nوأتحمل كامل المسؤولية بشأن هذا القرار،\nوعلى هذا أوقّع موافقاً(ة).', style: pw.TextStyle(fontSize: 13.5, fontWeight: pw.FontWeight.bold, lineSpacing: 5)),
+              pw.SizedBox(height: 18),
+              pw.Align(alignment: pw.Alignment.centerLeft, child: pw.Text('حرر في $cityName بتاريخ: $noticeDate', style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold))),
+              pw.SizedBox(height: 14),
+              pw.Table(
+                border: pw.TableBorder.all(color: PdfColors.black, width: 1.3),
+                children: [
+                  pw.TableRow(children: [
+                    pw.Padding(padding: const pw.EdgeInsets.all(6), child: pw.Center(child: pw.Text('اسم وتوقيع ولي الأمر', style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold)))),
+                    pw.Padding(padding: const pw.EdgeInsets.all(6), child: pw.Center(child: pw.Text('خاتم وتوقيع الإدارة', style: pw.TextStyle(fontSize: 12.5, fontWeight: pw.FontWeight.bold)))),
+                  ]),
+                  pw.TableRow(children: [pw.SizedBox(height: 80), pw.SizedBox(height: 80)]),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ));
+    }
+  }
 // 14. تقرير نقل تلميذ للمستشفى (نموذج فارغ أو خاص بالتلميذ)
   else if (actionType == 'hospital_transfer_report') {
     final items = (isBlank || enrichedStudents.isEmpty) ? [null] : enrichedStudents;
@@ -24179,6 +28710,7 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
 
   String _spotDayKey = 'monday';
   int _spotSlotIdx = 0;
+  DateTime _selectedWeekDate = DateTime.now();
 
   // التلاميذ والأولياء
   String _studentQuery = '';
@@ -24254,48 +28786,145 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
     final prefs = await SharedPreferences.getInstance();
     final schoolCode = (prefs.getString('school_code') ?? '').trim();
     await TeacherLeaveService.load(schoolCode);
-    final startCtrl = TextEditingController(text: DateFormat('yyyy-MM-dd').format(DateTime.now()));
-    final endCtrl = TextEditingController(text: DateFormat('yyyy-MM-dd').format(DateTime.now().add(const Duration(days: 3))));
+    final startCtrl = TextEditingController(
+      text: DateFormat('yyyy-MM-dd').format(_selectedWeekDate),
+    );
+    final endCtrl = TextEditingController(
+      text: DateFormat('yyyy-MM-dd')
+          .format(_selectedWeekDate.add(const Duration(days: 3))),
+    );
     final reasonCtrl = TextEditingController(text: 'رخصة إدارية / مرضية');
     if (!mounted) return;
     await showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDState) {
-          final normKey = teacherName.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+        builder: (dCtx, setDState) {
+          final normKey =
+          teacherName.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
           final leaves = TeacherLeaveService.leavesByTeacher[normKey] ?? [];
           return Directionality(
             textDirection: TextDirection.rtl,
             child: AlertDialog(
-              backgroundColor: const Color(0xFF1F2937),
-              title: Text('رخص الأستاذ(ة): $teacherName', style: const TextStyle(color: Colors.white, fontSize: 15)),
+              backgroundColor: AppThemeHelper.surface(dCtx),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: BorderSide(color: AppThemeHelper.border(dCtx)),
+              ),
+              title: Row(
+                children: [
+                  const Icon(Icons.event_busy, color: Color(0xFFF59E0B)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'رخصة الأستاذ(ة): $teacherName',
+                      style: TextStyle(
+                        color: AppThemeHelper.textPrimary(dCtx),
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
               content: SizedBox(
-                width: 420,
+                width: 430,
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     TextField(
                       controller: startCtrl,
-                      style: const TextStyle(color: Colors.white, fontSize: 13),
-                      decoration: const InputDecoration(labelText: 'تاريخ البداية (yyyy-MM-dd)', labelStyle: TextStyle(color: Colors.white70)),
+                      readOnly: true,
+                      style: TextStyle(
+                        color: AppThemeHelper.textPrimary(dCtx),
+                        fontSize: 13,
+                        fontWeight: FontWeight.bold,
+                      ),
+                      decoration: InputDecoration(
+                        labelText: 'من تاريخ (اضغط للاختيار)',
+                        filled: true,
+                        fillColor: AppThemeHelper.surfaceAlt(dCtx),
+                        suffixIcon: const Icon(Icons.calendar_today,
+                            color: Color(0xFF0EA5E9), size: 18),
+                      ),
+                      onTap: () async {
+                        final initDt =
+                            DateTime.tryParse(startCtrl.text) ?? _selectedWeekDate;
+                        final picked = await showDatePicker(
+                          context: dCtx,
+                          initialDate: initDt,
+                          firstDate: DateTime(2024),
+                          lastDate: DateTime(2030),
+                        );
+                        if (picked != null) {
+                          setDState(() {
+                            startCtrl.text =
+                                DateFormat('yyyy-MM-dd').format(picked);
+                            final endDt = DateTime.tryParse(endCtrl.text);
+                            if (endDt == null || endDt.isBefore(picked)) {
+                              endCtrl.text = startCtrl.text;
+                            }
+                          });
+                        }
+                      },
                     ),
                     const SizedBox(height: 8),
                     TextField(
                       controller: endCtrl,
-                      style: const TextStyle(color: Colors.white, fontSize: 13),
-                      decoration: const InputDecoration(labelText: 'تاريخ النهاية (yyyy-MM-dd)', labelStyle: TextStyle(color: Colors.white70)),
+                      readOnly: true,
+                      style: TextStyle(
+                        color: AppThemeHelper.textPrimary(dCtx),
+                        fontSize: 13,
+                        fontWeight: FontWeight.bold,
+                      ),
+                      decoration: InputDecoration(
+                        labelText: 'إلى تاريخ (اضغط للاختيار)',
+                        filled: true,
+                        fillColor: AppThemeHelper.surfaceAlt(dCtx),
+                        suffixIcon: const Icon(Icons.calendar_today,
+                            color: Color(0xFF0EA5E9), size: 18),
+                      ),
+                      onTap: () async {
+                        final initDt =
+                            DateTime.tryParse(endCtrl.text) ?? _selectedWeekDate;
+                        final picked = await showDatePicker(
+                          context: dCtx,
+                          initialDate: initDt,
+                          firstDate: DateTime(2024),
+                          lastDate: DateTime(2030),
+                        );
+                        if (picked != null) {
+                          setDState(() {
+                            endCtrl.text =
+                                DateFormat('yyyy-MM-dd').format(picked);
+                          });
+                        }
+                      },
                     ),
                     const SizedBox(height: 8),
                     TextField(
                       controller: reasonCtrl,
-                      style: const TextStyle(color: Colors.white, fontSize: 13),
-                      decoration: const InputDecoration(labelText: 'سبب / نوع الرخصة', labelStyle: TextStyle(color: Colors.white70)),
+                      style: TextStyle(
+                        color: AppThemeHelper.textPrimary(dCtx),
+                        fontSize: 13,
+                      ),
+                      decoration: InputDecoration(
+                        labelText: 'سبب / نوع الرخصة',
+                        filled: true,
+                        fillColor: AppThemeHelper.surfaceAlt(dCtx),
+                      ),
                     ),
                     const SizedBox(height: 12),
                     if (leaves.isNotEmpty) ...[
-                      const Align(
+                      Align(
                         alignment: Alignment.centerRight,
-                        child: Text('الرخص المسجلة:', style: TextStyle(color: Color(0xFFFDE047), fontSize: 12, fontWeight: FontWeight.bold)),
+                        child: Text(
+                          'الرخص المسجلة (${leaves.length}):',
+                          style: TextStyle(
+                            color: AppThemeHelper.accentTitle(dCtx),
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
                       ),
                       const SizedBox(height: 6),
                       ConstrainedBox(
@@ -24305,18 +28934,39 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                           itemCount: leaves.length,
                           itemBuilder: (_, i) {
                             final item = leaves[i];
-                            return ListTile(
-                              dense: true,
-                              contentPadding: EdgeInsets.zero,
-                              title: Text('${item['start']} ← ${item['end']}', style: const TextStyle(color: Colors.white, fontSize: 12)),
-                              subtitle: Text(item['reason'] ?? '', style: const TextStyle(color: Colors.white70, fontSize: 11)),
-                              trailing: IconButton(
-                                icon: const Icon(Icons.delete_outline, color: Color(0xFFEF4444), size: 18),
-                                onPressed: () async {
-                                  await TeacherLeaveService.removeLeave(schoolCode: schoolCode, teacherName: teacherName, index: i);
-                                  setDState(() {});
-                                  if (mounted) setState(() {});
-                                },
+                            return Card(
+                              color: AppThemeHelper.cardMuted(dCtx),
+                              margin: const EdgeInsets.only(bottom: 4),
+                              child: ListTile(
+                                dense: true,
+                                title: Text(
+                                  '${item['start']} ← ${item['end']}',
+                                  style: TextStyle(
+                                    color: AppThemeHelper.textPrimary(dCtx),
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                                subtitle: Text(
+                                  item['reason'] ?? '',
+                                  style: TextStyle(
+                                    color: AppThemeHelper.textSecondary(dCtx),
+                                    fontSize: 11,
+                                  ),
+                                ),
+                                trailing: IconButton(
+                                  icon: const Icon(Icons.delete_outline,
+                                      color: Color(0xFFEF4444), size: 18),
+                                  onPressed: () async {
+                                    await TeacherLeaveService.removeLeave(
+                                      schoolCode: schoolCode,
+                                      teacherName: teacherName,
+                                      index: i,
+                                    );
+                                    setDState(() {});
+                                    if (mounted) setState(() {});
+                                  },
+                                ),
                               ),
                             );
                           },
@@ -24327,8 +28977,14 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                 ),
               ),
               actions: [
-                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إغلاق')),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('إغلاق', style: TextStyle(color: Colors.grey)),
+                ),
                 ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF15803D),
+                  ),
                   onPressed: () async {
                     await TeacherLeaveService.addLeave(
                       schoolCode: schoolCode,
@@ -24340,8 +28996,11 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                     setDState(() {});
                     if (mounted) setState(() {});
                   },
-                  icon: const Icon(Icons.add, size: 16),
-                  label: const Text('تسجيل الرخصة'),
+                  icon: const Icon(Icons.save, size: 16, color: Colors.white),
+                  label: const Text(
+                    'حفظ الرخصة',
+                    style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                  ),
                 ),
               ],
             ),
@@ -25419,18 +30078,184 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
     );
   }
 
-  /// شبكة عرض استعمال الزمن المتجاوبة بعرض الشاشة الكامل مع توهج قوي ولفت انتباه للحصة الحالية
+  DateTime _getWeekMonday(DateTime ref) {
+    final diff = ref.weekday - DateTime.monday;
+    final monday = ref.subtract(Duration(days: diff >= 0 ? diff : 0));
+    return DateTime(monday.year, monday.month, monday.day);
+  }
+
+  Widget _buildWeekCalendarBar() {
+    final bool light = AppThemeHelper.isLight(context);
+    final weekMon = _getWeekMonday(_selectedWeekDate);
+    final weekSat = weekMon.add(const Duration(days: 5));
+    final monStr = DateFormat('dd/MM/yyyy').format(weekMon);
+    final satStr = DateFormat('dd/MM/yyyy').format(weekSat);
+    final selHoliday = SchoolAgendaService.getHolidayForDate(_selectedWeekDate);
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: AppThemeHelper.surface(context),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: selHoliday != null
+              ? const Color(0xFF10B981)
+              : AppThemeHelper.border(context),
+        ),
+      ),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.calendar_month,
+                  size: 18, color: AppThemeHelper.accentLink(context)),
+              const SizedBox(width: 6),
+              Text(
+                'الأسبوع: $monStr  ←  $satStr',
+                style: TextStyle(
+                  color: AppThemeHelper.textPrimary(context),
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              if (selHoliday != null) ...[
+                const SizedBox(width: 8),
+                Container(
+                  padding:
+                  const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: light
+                        ? const Color(0xFFD1FAE5)
+                        : const Color(0xFF065F46),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '🏖️ ${selHoliday['title']}',
+                    style: TextStyle(
+                      color: light
+                          ? const Color(0xFF065F46)
+                          : const Color(0xFF6EE7B7),
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          Wrap(
+            spacing: 4,
+            children: [
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  padding:
+                  const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  minimumSize: const Size(0, 30),
+                  side: BorderSide(color: AppThemeHelper.border(context)),
+                ),
+                onPressed: () => setState(() {
+                  _selectedWeekDate =
+                      _selectedWeekDate.subtract(const Duration(days: 7));
+                }),
+                icon: Icon(Icons.chevron_right,
+                    size: 16, color: AppThemeHelper.textPrimary(context)),
+                label: Text('السابق',
+                    style: TextStyle(
+                        fontSize: 11,
+                        color: AppThemeHelper.textPrimary(context))),
+              ),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF0284C7),
+                  padding:
+                  const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  minimumSize: const Size(0, 30),
+                ),
+                onPressed: () async {
+                  final picked = await showDatePicker(
+                    context: context,
+                    initialDate: _selectedWeekDate,
+                    firstDate: DateTime(2024),
+                    lastDate: DateTime(2030),
+                  );
+                  if (picked != null && mounted) {
+                    setState(() => _selectedWeekDate = picked);
+                  }
+                },
+                icon: const Icon(Icons.date_range,
+                    size: 15, color: Colors.white),
+                label: const Text('اختر تاريخاً',
+                    style: TextStyle(
+                        fontSize: 11,
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold)),
+              ),
+              OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  padding:
+                  const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  minimumSize: const Size(0, 30),
+                  side: BorderSide(color: AppThemeHelper.border(context)),
+                ),
+                onPressed: () => setState(() {
+                  _selectedWeekDate = DateTime.now();
+                }),
+                child: Text('اليوم',
+                    style: TextStyle(
+                        fontSize: 11,
+                        color: AppThemeHelper.accentLink(context),
+                        fontWeight: FontWeight.bold)),
+              ),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  padding:
+                  const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  minimumSize: const Size(0, 30),
+                  side: BorderSide(color: AppThemeHelper.border(context)),
+                ),
+                onPressed: () => setState(() {
+                  _selectedWeekDate =
+                      _selectedWeekDate.add(const Duration(days: 7));
+                }),
+                icon: Icon(Icons.chevron_left,
+                    size: 16, color: AppThemeHelper.textPrimary(context)),
+                label: Text('التالي',
+                    style: TextStyle(
+                        fontSize: 11,
+                        color: AppThemeHelper.textPrimary(context))),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// شبكة عرض استعمال الزمن المتجاوبة بعرض الشاشة الكامل مع ربط العطل ورخص الأساتذة والحصة الحالية
   Widget _buildTimetableGrid({
     required List<TimetableSlotEntry> entries,
     required bool isTeacher,
   }) {
+    final bool light = AppThemeHelper.isLight(context);
+    final DateTime weekMonday = _getWeekMonday(_selectedWeekDate);
+    final DateTime todayNow = DateTime.now();
+    final DateTime todayOnly =
+    DateTime(todayNow.year, todayNow.month, todayNow.day);
+    final bool isCurrentWeek = _getWeekMonday(todayOnly) == weekMonday;
+
     return LayoutBuilder(
       builder: (context, constraints) {
         final bool isWide = constraints.maxWidth >= 780;
-        final double dayColWidth = isWide ? 78 : 64;
+        final double dayColWidth = isWide ? 84 : 68;
         final double availableForCells = constraints.maxWidth - dayColWidth - 4;
         final double cellWidth =
-        isWide ? (availableForCells / 8).clamp(96.0, 160.0) : 90.0;
+        isWide ? (availableForCells / 8).clamp(96.0, 160.0) : 92.0;
 
         return AnimatedBuilder(
           animation: _pulseController,
@@ -25445,11 +30270,16 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                   children: [
                     Container(
                       width: dayColWidth,
-                      height: 36,
+                      height: 38,
                       alignment: Alignment.center,
                       decoration: BoxDecoration(
-                        color: const Color(0xFF312E81),
-                        border: Border.all(color: Colors.white24, width: 0.5),
+                        color: light
+                            ? const Color(0xFF1E40AF)
+                            : const Color(0xFF312E81),
+                        border: Border.all(
+                          color: light ? Colors.white30 : Colors.white24,
+                          width: 0.5,
+                        ),
                         borderRadius: const BorderRadius.only(
                             topRight: Radius.circular(8)),
                       ),
@@ -25462,10 +30292,11 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                       ),
                     ),
                     ...List.generate(8, (idx) {
-                      final bool isSpotCol = idx == _spotSlotIdx;
+                      final bool isSpotCol =
+                          isCurrentWeek && idx == _spotSlotIdx;
                       return Container(
                         width: cellWidth,
-                        height: 36,
+                        height: 38,
                         alignment: Alignment.center,
                         decoration: BoxDecoration(
                           gradient: isSpotCol
@@ -25476,11 +30307,15 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                             ],
                           )
                               : null,
-                          color: isSpotCol ? null : const Color(0xFF4338CA),
+                          color: isSpotCol
+                              ? null
+                              : (light
+                              ? const Color(0xFF2563EB)
+                              : const Color(0xFF4338CA)),
                           border: Border.all(
                             color: isSpotCol
                                 ? const Color(0xFFFDE047)
-                                : Colors.white24,
+                                : (light ? Colors.white38 : Colors.white24),
                             width: isSpotCol ? 1.5 : 0.5,
                           ),
                         ),
@@ -25500,14 +30335,26 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                 ),
 
                 // صفوف الأيام
-                ...TimetableHelper.dayKeys.map((dKey) {
-                  final bool isSpotRow = dKey == _spotDayKey;
+                ...TimetableHelper.dayKeys.asMap().entries.map((dayEntry) {
+                  final int dIdx = dayEntry.key;
+                  final String dKey = dayEntry.value;
+                  final DateTime dayDate =
+                  weekMonday.add(Duration(days: dIdx));
+                  final String dayDateStr =
+                  DateFormat('yyyy-MM-dd').format(dayDate);
+                  final String dayShortDate =
+                  DateFormat('dd/MM').format(dayDate);
+                  final Map<String, dynamic>? holiday =
+                  SchoolAgendaService.getHolidayForDate(dayDate);
+                  final bool isSpotRow = isCurrentWeek && dKey == _spotDayKey;
+
                   return Row(
                     children: [
                       Container(
                         width: dayColWidth,
-                        height: 68,
+                        height: 70,
                         alignment: Alignment.center,
+                        padding: const EdgeInsets.symmetric(horizontal: 2),
                         decoration: BoxDecoration(
                           gradient: isSpotRow
                               ? const LinearGradient(
@@ -25517,7 +30364,13 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                             ],
                           )
                               : null,
-                          color: isSpotRow ? null : const Color(0xFF3730A3),
+                          color: isSpotRow
+                              ? null
+                              : (holiday != null
+                              ? const Color(0xFF065F46)
+                              : (light
+                              ? const Color(0xFF1E3A8A)
+                              : const Color(0xFF3730A3))),
                           border: Border.all(
                             color: isSpotRow
                                 ? const Color(0xFFFDE047)
@@ -25525,20 +30378,35 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                             width: isSpotRow ? 1.5 : 0.5,
                           ),
                         ),
-                        child: Text(
-                          TimetableHelper.dayLabelsAr[dKey]!,
-                          style: TextStyle(
-                            color: isSpotRow
-                                ? const Color(0xFFFEF08A)
-                                : Colors.white,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 12,
-                          ),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Text(
+                              TimetableHelper.dayLabelsAr[dKey]!,
+                              style: TextStyle(
+                                color: isSpotRow
+                                    ? const Color(0xFFFEF08A)
+                                    : Colors.white,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 11.5,
+                              ),
+                            ),
+                            Text(
+                              dayShortDate,
+                              style: TextStyle(
+                                color: holiday != null
+                                    ? const Color(0xFF6EE7B7)
+                                    : Colors.white70,
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                       ...List.generate(8, (slotIdx) {
-                        final bool isSpotlight =
-                        (dKey == _spotDayKey && slotIdx == _spotSlotIdx);
+                        final bool isSpotlight = isCurrentWeek &&
+                            (dKey == _spotDayKey && slotIdx == _spotSlotIdx);
 
                         TimetableSlotEntry? slot;
                         for (final e in entries) {
@@ -25548,13 +30416,66 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                           }
                         }
 
-                        // الخانة الفارغة
+                        // 1. إذا صادف اليوم عطلة رسمية أو عيداً -> تظهر العطلة داخل الخانة تلقائياً
+                        if (holiday != null) {
+                          final holTitle =
+                          (holiday['title'] ?? 'عطلة رسمية').toString();
+                          return Container(
+                            width: cellWidth,
+                            height: 70,
+                            padding: const EdgeInsets.all(3),
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: light
+                                  ? const Color(0xFFD1FAE5)
+                                  : const Color(0xFF064E3B)
+                                  .withValues(alpha: 0.75),
+                              border: Border.all(
+                                color: const Color(0xFF10B981)
+                                    .withValues(alpha: 0.7),
+                                width: 0.8,
+                              ),
+                            ),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Text(
+                                    '🏖️ عطلة',
+                                    style: TextStyle(
+                                      color: light
+                                          ? const Color(0xFF065F46)
+                                          : const Color(0xFF6EE7B7),
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 10.5,
+                                    ),
+                                  ),
+                                  Text(
+                                    holTitle,
+                                    textAlign: TextAlign.center,
+                                    maxLines: 2,
+                                    style: TextStyle(
+                                      color: light
+                                          ? const Color(0xFF047857)
+                                          : Colors.white,
+                                      fontWeight: FontWeight.w600,
+                                      fontSize: 9.0,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        }
+
+                        // 2. الخانة الفارغة
                         if (slot == null) {
                           return Transform.scale(
                             scale: isSpotlight ? (1.0 + 0.03 * glowVal) : 1.0,
                             child: Container(
                               width: cellWidth,
-                              height: 68,
+                              height: 70,
                               alignment: Alignment.center,
                               decoration: BoxDecoration(
                                 gradient: isSpotlight
@@ -25572,8 +30493,10 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                                     : null,
                                 color: isSpotlight
                                     ? null
+                                    : (light
+                                    ? const Color(0xFFF8FAFC)
                                     : const Color(0xFF111827)
-                                    .withValues(alpha: 0.7),
+                                    .withValues(alpha: 0.7)),
                                 boxShadow: isSpotlight
                                     ? [
                                   BoxShadow(
@@ -25589,9 +30512,11 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                                   color: isSpotlight
                                       ? Color.lerp(const Color(0xFFFDE047),
                                       Colors.white, glowVal)!
-                                      : Colors.white12,
+                                      : (light
+                                      ? const Color(0xFFCBD5E1)
+                                      : Colors.white12),
                                   width:
-                                  isSpotlight ? (2.8 + 1.0 * glowVal) : 0.5,
+                                  isSpotlight ? (2.8 + 1.0 * glowVal) : 0.6,
                                 ),
                               ),
                               child: null,
@@ -25599,14 +30524,86 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                           );
                         }
 
-                        // الخانة الممتلئة بالحصة
+                        // 3. التحقق من رخصة الأستاذ في هذا التاريخ
+                        final String? leaveReason =
+                        TeacherLeaveService.getLeaveReasonOnDate(
+                          slot.teacher,
+                          dayDateStr,
+                        );
+
+                        if (leaveReason != null) {
+                          return Container(
+                            width: cellWidth,
+                            height: 70,
+                            padding: const EdgeInsets.all(3),
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: light
+                                  ? const Color(0xFFFEE2E2)
+                                  : const Color(0xFF7F1D1D)
+                                  .withValues(alpha: 0.78),
+                              border: Border.all(
+                                color: const Color(0xFFEF4444),
+                                width: 1.2,
+                              ),
+                            ),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFDC2626),
+                                      borderRadius: BorderRadius.circular(5),
+                                    ),
+                                    child: const Text(
+                                      'في رخصة',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 10.5,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    isTeacher ? slot.className : slot.teacher,
+                                    maxLines: 1,
+                                    style: TextStyle(
+                                      color: light
+                                          ? const Color(0xFF7F1D1D)
+                                          : const Color(0xFFFECACA),
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 9.5,
+                                    ),
+                                  ),
+                                  Text(
+                                    leaveReason,
+                                    maxLines: 1,
+                                    style: TextStyle(
+                                      color: light
+                                          ? const Color(0xFF991B1B)
+                                          : Colors.white70,
+                                      fontSize: 8.5,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        }
+
+                        // 4. الخانة الممتلئة بالحصة العادية
                         final bg =
                         TimetableHelper.getSubjectColor(slot.subject);
                         return Transform.scale(
                           scale: isSpotlight ? (1.0 + 0.035 * glowVal) : 1.0,
                           child: Container(
                             width: cellWidth,
-                            height: 68,
+                            height: 70,
                             decoration: BoxDecoration(
                               gradient: isSpotlight
                                   ? LinearGradient(
@@ -25626,7 +30623,7 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                                   : null,
                               color: isSpotlight
                                   ? null
-                                  : bg.withValues(alpha: 0.25),
+                                  : bg.withValues(alpha: light ? 0.24 : 0.25),
                               boxShadow: isSpotlight
                                   ? [
                                 BoxShadow(
@@ -25648,68 +30645,69 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                                 color: isSpotlight
                                     ? Color.lerp(const Color(0xFFFDE047),
                                     Colors.white, glowVal)!
-                                    : bg.withValues(alpha: 0.85),
+                                    : bg.withValues(alpha: light ? 0.9 : 0.85),
                                 width:
                                 isSpotlight ? (3.0 + 1.2 * glowVal) : 1.0,
                               ),
                             ),
-                            child: Stack(
-                              alignment: Alignment.center,
-                              children: [
-                                Padding(
-                                  padding: const EdgeInsets.only(
-                                      top: 2, bottom: 2, left: 4, right: 4),
-                                  child: FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    child: Column(
-                                      mainAxisAlignment:
-                                      MainAxisAlignment.center,
-                                      children: [
-                                        Text(
-                                          slot.subject,
-                                          maxLines: 1,
-                                          style: TextStyle(
-                                              color: isSpotlight
-                                                  ? Colors.white
-                                                  : const Color(0xFFFDE047),
-                                              fontWeight: FontWeight.bold,
-                                              fontSize: 11.5),
-                                        ),
-                                        Text(
-                                          isTeacher
-                                              ? slot.className
-                                              : slot.teacher,
-                                          maxLines: 1,
-                                          style: const TextStyle(
-                                              color: Colors.white,
-                                              fontWeight: FontWeight.w600,
-                                              fontSize: 10),
-                                        ),
-                                        const SizedBox(height: 1),
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                              horizontal: 5, vertical: 1),
-                                          decoration: BoxDecoration(
-                                            color: isSpotlight
-                                                ? Colors.black87
-                                                : Colors.black54,
-                                            borderRadius:
-                                            BorderRadius.circular(4),
-                                          ),
-                                          child: Text(
-                                            slot.room,
-                                            maxLines: 1,
-                                            style: const TextStyle(
-                                                color: Color(0xFF7DD3FC),
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 9.5),
-                                          ),
-                                        ),
-                                      ],
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                  vertical: 2, horizontal: 4),
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Text(
+                                      slot.subject,
+                                      maxLines: 1,
+                                      style: TextStyle(
+                                          color: isSpotlight
+                                              ? Colors.white
+                                              : (light
+                                              ? const Color(0xFF0F172A)
+                                              : const Color(0xFFFDE047)),
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 11.5),
                                     ),
-                                  ),
+                                    Text(
+                                      isTeacher
+                                          ? slot.className
+                                          : slot.teacher,
+                                      maxLines: 1,
+                                      style: TextStyle(
+                                          color: isSpotlight
+                                              ? Colors.white
+                                              : (light
+                                              ? const Color(0xFF1E293B)
+                                              : Colors.white),
+                                          fontWeight: FontWeight.w700,
+                                          fontSize: 10),
+                                    ),
+                                    const SizedBox(height: 1),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 5, vertical: 1),
+                                      decoration: BoxDecoration(
+                                        color: isSpotlight
+                                            ? Colors.black87
+                                            : (light
+                                            ? const Color(0xFF1E3A8A)
+                                            : Colors.black54),
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: Text(
+                                        slot.room,
+                                        maxLines: 1,
+                                        style: const TextStyle(
+                                            color: Color(0xFF7DD3FC),
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 9.5),
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                              ],
+                              ),
                             ),
                           ),
                         );
@@ -25741,43 +30739,21 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
       child: Scaffold(
         bottomNavigationBar: Container(
           padding: const EdgeInsets.all(10),
-          color: const Color(0xFF111827),
+          color: AppThemeHelper.surfaceAlt(context),
           child: Row(
             children: [
               Expanded(
                 child: ElevatedButton.icon(
-                  onPressed: () {
-                    showDialog(
-                      context: context,
-                      builder: (ctx) => Directionality(
-                        textDirection: TextDirection.rtl,
-                        child: AlertDialog(
-                          backgroundColor: const Color(0xFF1F2937),
-                          title: const Text('دليل بوابة استعمال الزمن',
-                              style: TextStyle(color: Color(0xFF38BDF8))),
-                          content: const Text(
-                            'يمكنك عرض ومشاركة استعمال الزمن كملف (PDF) أو إرساله نصياً عبر واتساب و SMS لأولياء الأمور والأساتذة، بالإضافة إلى البحث عن القاعات الشاغرة وتوافق حصص الدعم.',
-                            style:
-                            TextStyle(color: Colors.white, fontSize: 12),
-                          ),
-                          actions: [
-                            TextButton(
-                                onPressed: () => Navigator.pop(ctx),
-                                child: const Text('إغلاق'))
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                  icon: const Icon(Icons.menu_book,
+                  onPressed: () => openAppDocumentsFolder(context),
+                  icon: const Icon(Icons.folder_open,
                       size: 14, color: Colors.white),
-                  label: const Text('الدليل',
+                  label: const Text('مجلد الوثائق',
                       style: TextStyle(
                           color: Colors.white,
                           fontSize: 10,
                           fontWeight: FontWeight.bold)),
                   style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF2563EB),
+                      backgroundColor: const Color(0xFF0D9488),
                       padding: const EdgeInsets.symmetric(vertical: 8)),
                 ),
               ),
@@ -25833,6 +30809,10 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                       if (!await dir.exists()) {
                         await dir.create(recursive: true);
                       }
+                      if (Platform.isWindows) {
+                        await Process.run('explorer.exe', [dir.path]);
+                        return;
+                      }
                     }
                     await OpenFile.open(path);
                   },
@@ -25852,12 +30832,8 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
           ),
         ),
         body: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              colors: [Color(0xFF1E1B4B), Color(0xFF111827)],
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-            ),
+          decoration: BoxDecoration(
+            gradient: AppThemeHelper.pageGradient(context),
           ),
           child: SafeArea(
             child: Padding(
@@ -25918,23 +30894,39 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                         ),
                         Align(
                           alignment: Alignment.centerLeft,
-                          child: IconButton(
-                            icon:
-                            const Icon(Icons.refresh, color: Colors.white),
-                            onPressed: () async {
-                              final messenger = ScaffoldMessenger.of(context);
-                              _reloadAllTimetableData();
-                              await _loadHeader();
-                              await _ensureTeachersDataLoaded();
-                              messenger.showSnackBar(
-                                const SnackBar(
-                                  content: Text(
-                                      '🔄 تم تحديث بيانات استعمال الزمن وأرقام الأساتذة'),
-                                  backgroundColor: Colors.blue,
-                                  duration: Duration(seconds: 2),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              IconButton(
+                                tooltip: 'تبديل الوضع الليلي / النهاري',
+                                icon: Icon(
+                                  AppThemeHelper.isLight(context)
+                                      ? Icons.dark_mode
+                                      : Icons.light_mode,
+                                  color: const Color(0xFFFDE047),
                                 ),
-                              );
-                            },
+                                onPressed: () => ThemeModeService.toggle(),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.refresh,
+                                    color: Colors.white),
+                                onPressed: () async {
+                                  final messenger =
+                                  ScaffoldMessenger.of(context);
+                                  _reloadAllTimetableData();
+                                  await _loadHeader();
+                                  await _ensureTeachersDataLoaded();
+                                  messenger.showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                          '🔄 تم تحديث بيانات استعمال الزمن وأرقام الأساتذة'),
+                                      backgroundColor: Colors.blue,
+                                      duration: Duration(seconds: 2),
+                                    ),
+                                  );
+                                },
+                              ),
+                            ],
                           ),
                         ),
                       ],
@@ -25952,15 +30944,21 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                           0, 'التلاميذ والأولياء', Icons.family_restroom),
                       _buildModeButton(1, 'الأقسام', Icons.groups),
                       _buildModeButton(2, 'الأساتذة', Icons.school),
-                      _buildModeButton(6, 'أساتذة القسم', Icons.person_pin_circle),
+                      _buildModeButton(
+                          6, 'أساتذة القسم', Icons.person_pin_circle),
                       _buildModeButton(3, 'القاعات والدعم', Icons.meeting_room),
                       _buildModeButton(4, 'الرادار الآن', Icons.radar),
-                      _buildModeButton(
-                          5, 'المواعيد والامتحانات والعطل', Icons.event_available),
+                      _buildModeButton(5, 'المواعيد والامتحانات والعطل',
+                          Icons.event_available),
                     ],
                   ),
 
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 8),
+
+                  if (_activeSectionIndex == 0 ||
+                      _activeSectionIndex == 1 ||
+                      _activeSectionIndex == 2)
+                    _buildWeekCalendarBar(),
 
                   // 3. محتوى البوابة
                   Expanded(
@@ -25977,17 +30975,30 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
 
   Widget _buildModeButton(int index, String label, IconData icon) {
     final bool isActive = _activeSectionIndex == index;
+    final bool light = AppThemeHelper.isLight(context);
     return ElevatedButton.icon(
       onPressed: () => setState(() => _activeSectionIndex = index),
-      icon: Icon(icon, size: 15, color: Colors.white),
+      icon: Icon(
+        icon,
+        size: 15,
+        color: isActive ? Colors.white : AppThemeHelper.textPrimary(context),
+      ),
       label: Text(
         label,
-        style: const TextStyle(
-            color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.bold),
+        style: TextStyle(
+          color: isActive ? Colors.white : AppThemeHelper.textPrimary(context),
+          fontSize: 11.5,
+          fontWeight: FontWeight.bold,
+        ),
       ),
       style: ElevatedButton.styleFrom(
-        backgroundColor:
-        isActive ? const Color(0xFF15803D) : const Color(0xFF374151),
+        backgroundColor: isActive
+            ? const Color(0xFF15803D)
+            : (light ? Colors.white : const Color(0xFF374151)),
+        elevation: isActive ? 3 : (light ? 1 : 0),
+        side: isActive
+            ? null
+            : BorderSide(color: AppThemeHelper.border(context)),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
       ),
@@ -26017,6 +31028,7 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
 
   // ==================== 0. التلاميذ والأولياء (متجاوب للهاتف والحاسوب) ====================
   Widget _buildStudentsSplitSection() {
+    final bool light = AppThemeHelper.isLight(context);
     final List<dynamic> allStudents = globalStudentsData
         .whereType()
         .map((e) => Map<String, dynamic>.from(e))
@@ -26027,351 +31039,361 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
         .where((c) => c.isNotEmpty)
         .toSet()
         .toList()
-    ..sort();
+      ..sort();
 
     final String activeClassFilter =
     (_studentClassFilter == 'الكل' || allClasses.contains(_studentClassFilter))
-    ? _studentClassFilter
+        ? _studentClassFilter
         : 'الكل';
 
     final filteredStudents = allStudents.where((st) {
-    final cls = (st['class'] ?? '').toString().trim();
-    final name = (st['full_name'] ?? st['name'] ?? '').toString().trim();
-    final code = (st['code'] ?? st['massar'] ?? '').toString().trim();
-    if (activeClassFilter != 'الكل' && cls != activeClassFilter) {
-    return false;
-    }
-    if (_studentQuery.trim().isNotEmpty) {
-    final q = _studentQuery.trim().toLowerCase();
-    if (!name.toLowerCase().contains(q) &&
-    !code.toLowerCase().contains(q) &&
-    !cls.toLowerCase().contains(q)) {
-    return false;
-    }
-    }
-    return true;
+      final cls = (st['class'] ?? '').toString().trim();
+      final name = (st['full_name'] ?? st['name'] ?? '').toString().trim();
+      final code = (st['code'] ?? st['massar'] ?? '').toString().trim();
+      if (activeClassFilter != 'الكل' && cls != activeClassFilter) {
+        return false;
+      }
+      if (_studentQuery.trim().isNotEmpty) {
+        final q = _studentQuery.trim().toLowerCase();
+        if (!name.toLowerCase().contains(q) &&
+            !code.toLowerCase().contains(q) &&
+            !cls.toLowerCase().contains(q)) {
+          return false;
+        }
+      }
+      return true;
     }).toList();
 
     Map<String, dynamic>? activeStudent = _selectedStudent;
     if (filteredStudents.isNotEmpty) {
-    final currentKey = activeStudent != null
-    ? '${activeStudent['code'] ?? activeStudent['massar']}_${activeStudent['full_name'] ?? activeStudent['name']}'
-        : '';
-    final existsInFiltered = filteredStudents.any((s) =>
-    '${s['code'] ?? s['massar']}_${s['full_name'] ?? s['name']}' ==
-    currentKey);
-    if (!existsInFiltered) {
-    activeStudent = filteredStudents.first;
-    }
+      final currentKey = activeStudent != null
+          ? '${activeStudent['code'] ?? activeStudent['massar']}_${activeStudent['full_name'] ?? activeStudent['name']}'
+          : '';
+      final existsInFiltered = filteredStudents.any((s) =>
+      '${s['code'] ?? s['massar']}_${s['full_name'] ?? s['name']}' ==
+          currentKey);
+      if (!existsInFiltered) {
+        activeStudent = filteredStudents.first;
+      }
     } else if (_studentQuery.trim().isNotEmpty || activeClassFilter != 'الكل') {
-    activeStudent = null;
+      activeStudent = null;
     }
 
     final String activeKey = activeStudent != null
-    ? '${activeStudent['code'] ?? activeStudent['massar']}_${activeStudent['full_name'] ?? activeStudent['name']}'
+        ? '${activeStudent['code'] ?? activeStudent['massar']}_${activeStudent['full_name'] ?? activeStudent['name']}'
         : '';
 
     final String stName = activeStudent != null
-    ? (activeStudent['full_name'] ?? activeStudent['name'] ?? '').toString()
+        ? (activeStudent['full_name'] ?? activeStudent['name'] ?? '').toString()
         : '';
     final String stClass = activeStudent != null
-    ? (activeStudent['class'] ?? '').toString().trim()
+        ? (activeStudent['class'] ?? '').toString().trim()
         : '';
     final String stCode = activeStudent != null
-    ? (activeStudent['code'] ?? activeStudent['massar'] ?? '')
+        ? (activeStudent['code'] ?? activeStudent['massar'] ?? '')
         .toString()
         .trim()
         : '';
 
     final List<PhoneContactOption> phoneOptions = activeStudent != null
-    ? TimetableHelper.extractStudentPhoneOptions(activeStudent)
+        ? TimetableHelper.extractStudentPhoneOptions(activeStudent)
         : [];
     if (phoneOptions.isNotEmpty &&
-    !phoneOptions.any((p) => p.phone == _selectedStudentPhone)) {
-    _selectedStudentPhone = phoneOptions.first.phone;
+        !phoneOptions.any((p) => p.phone == _selectedStudentPhone)) {
+      _selectedStudentPhone = phoneOptions.first.phone;
     } else if (phoneOptions.isEmpty) {
-    _selectedStudentPhone = '';
+      _selectedStudentPhone = '';
     }
 
     final classEntries =
     _allEntries.where((e) => e.className == stClass).toList();
 
     return Column(
-    children: [
-    // شريط البحث والقوائم المنسدلة (متجاوب للهاتف والحاسوب)
-    LayoutBuilder(
-    builder: (context, constraints) {
-    final bool isMobile = constraints.maxWidth < 680;
-    final searchField = TextField(
-    onChanged: (val) {
-    setState(() {
-    _studentQuery = val;
-    if (val.trim().isNotEmpty) {
-    final q = val.trim().toLowerCase();
-    for (final st in allStudents) {
-    final cls = (st['class'] ?? '').toString().trim();
-    if (activeClassFilter != 'الكل' &&
-    cls != activeClassFilter) {
-    continue;
-    }
-    final n = (st['full_name'] ?? st['name'] ?? '')
-        .toString()
-        .toLowerCase();
-    final c = (st['code'] ?? st['massar'] ?? '')
-        .toString()
-        .toLowerCase();
-    if (n.contains(q) || c.contains(q)) {
-    _selectedStudent = st;
-    final opts =
-    TimetableHelper.extractStudentPhoneOptions(st);
-    _selectedStudentPhone =
-    opts.isNotEmpty ? opts.first.phone : '';
-    break;
-    }
-    }
-    }
-    });
-    },
-    style: const TextStyle(color: Colors.white, fontSize: 13),
-    decoration: InputDecoration(
-    hintText: 'ابحث باسم التلميذ أو رمز مسار...',
-    hintStyle:
-    const TextStyle(color: Color(0xFFFDE047), fontSize: 12),
-    prefixIcon: const Icon(Icons.search,
-    color: Color(0xFF10B981), size: 20),
-    filled: true,
-    fillColor: const Color(0xFF1F2937),
-    isDense: true,
-    contentPadding:
-    const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
-    border:
-    OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-    ),
-    );
+      children: [
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final bool isMobile = constraints.maxWidth < 680;
+            final searchField = TextField(
+              onChanged: (val) {
+                setState(() {
+                  _studentQuery = val;
+                  if (val.trim().isNotEmpty) {
+                    final q = val.trim().toLowerCase();
+                    for (final st in allStudents) {
+                      final cls = (st['class'] ?? '').toString().trim();
+                      if (activeClassFilter != 'الكل' &&
+                          cls != activeClassFilter) {
+                        continue;
+                      }
+                      final n = (st['full_name'] ?? st['name'] ?? '')
+                          .toString()
+                          .toLowerCase();
+                      final c = (st['code'] ?? st['massar'] ?? '')
+                          .toString()
+                          .toLowerCase();
+                      if (n.contains(q) || c.contains(q)) {
+                        _selectedStudent = st;
+                        final opts =
+                        TimetableHelper.extractStudentPhoneOptions(st);
+                        _selectedStudentPhone =
+                        opts.isNotEmpty ? opts.first.phone : '';
+                        break;
+                      }
+                    }
+                  }
+                });
+              },
+              style: TextStyle(
+                  color: AppThemeHelper.textPrimary(context), fontSize: 13),
+              decoration: InputDecoration(
+                hintText: 'ابحث باسم التلميذ أو رمز مسار...',
+                hintStyle: TextStyle(
+                    color: AppThemeHelper.textSecondary(context), fontSize: 12),
+                prefixIcon: const Icon(Icons.search,
+                    color: Color(0xFF10B981), size: 20),
+                filled: true,
+                fillColor: AppThemeHelper.surface(context),
+                isDense: true,
+                contentPadding:
+                const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                border:
+                OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+            );
 
-    final classDropdown = DropdownButtonFormField<String>(
-    key: ValueKey('st_cls_$activeClassFilter'),
-    initialValue: activeClassFilter,
-    isExpanded: true,
-    dropdownColor: const Color(0xFF111827),
-    style: const TextStyle(color: Colors.white, fontSize: 12),
-    decoration: InputDecoration(
-    labelText: 'القسم',
-    labelStyle:
-    const TextStyle(color: Color(0xFFFDE047), fontSize: 11),
-    filled: true,
-    fillColor: const Color(0xFF1F2937),
-    isDense: true,
-    contentPadding:
-    const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
-    border:
-    OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-    ),
-    items: ['الكل', ...allClasses]
-        .map((c) => DropdownMenuItem(
-    value: c,
-    child: Text(c, overflow: TextOverflow.ellipsis)))
-        .toList(),
-    onChanged: (val) {
-    if (val == null) return;
-    setState(() {
-    _studentClassFilter = val;
-    for (final st in allStudents) {
-    if (val == 'الكل' ||
-    (st['class'] ?? '').toString().trim() == val) {
-    _selectedStudent = st;
-    final opts =
-    TimetableHelper.extractStudentPhoneOptions(st);
-    _selectedStudentPhone =
-    opts.isNotEmpty ? opts.first.phone : '';
-    break;
-    }
-    }
-    });
-    },
-    );
+            final classDropdown = DropdownButtonFormField<String>(
+              key: ValueKey('st_cls_$activeClassFilter'),
+              initialValue: activeClassFilter,
+              isExpanded: true,
+              dropdownColor: AppThemeHelper.surface(context),
+              style: TextStyle(
+                  color: AppThemeHelper.textPrimary(context), fontSize: 12),
+              decoration: InputDecoration(
+                labelText: 'القسم',
+                labelStyle: TextStyle(
+                    color: AppThemeHelper.accentTitle(context), fontSize: 11),
+                filled: true,
+                fillColor: AppThemeHelper.surface(context),
+                isDense: true,
+                contentPadding:
+                const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                border:
+                OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+              items: ['الكل', ...allClasses]
+                  .map((c) => DropdownMenuItem(
+                  value: c,
+                  child: Text(c, overflow: TextOverflow.ellipsis)))
+                  .toList(),
+              onChanged: (val) {
+                if (val == null) return;
+                setState(() {
+                  _studentClassFilter = val;
+                  for (final st in allStudents) {
+                    if (val == 'الكل' ||
+                        (st['class'] ?? '').toString().trim() == val) {
+                      _selectedStudent = st;
+                      final opts =
+                      TimetableHelper.extractStudentPhoneOptions(st);
+                      _selectedStudentPhone =
+                      opts.isNotEmpty ? opts.first.phone : '';
+                      break;
+                    }
+                  }
+                });
+              },
+            );
 
-    final studentDropdown = DropdownButtonFormField<String>(
-    key: ValueKey('st_pick_${activeClassFilter}_$activeKey'),
-    initialValue: filteredStudents.any((s) =>
-    '${s['code'] ?? s['massar']}_${s['full_name'] ?? s['name']}' ==
-    activeKey)
-    ? activeKey
-        : null,
-    isExpanded: true,
-    dropdownColor: const Color(0xFF111827),
-    style: const TextStyle(color: Colors.white, fontSize: 12),
-    decoration: InputDecoration(
-    labelText: 'التلميذ(ة) (${filteredStudents.length})',
-    labelStyle:
-    const TextStyle(color: Color(0xFF38BDF8), fontSize: 11),
-    filled: true,
-    fillColor: const Color(0xFF1F2937),
-    isDense: true,
-    contentPadding:
-    const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
-    border:
-    OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-    ),
-    items: filteredStudents.map((st) {
-    final k =
-    '${st['code'] ?? st['massar']}_${st['full_name'] ?? st['name']}';
-    final n = (st['full_name'] ?? st['name'] ?? '').toString();
-    final c = (st['class'] ?? '').toString();
-    return DropdownMenuItem<String>(
-    value: k,
-    child: Text('$n ($c)', overflow: TextOverflow.ellipsis),
-    );
-    }).toList(),
-    onChanged: (val) {
-    if (val == null) return;
-    final found = filteredStudents.firstWhere(
-    (s) =>
-    '${s['code'] ?? s['massar']}_${s['full_name'] ?? s['name']}' ==
-    val,
-    );
-    setState(() {
-    _selectedStudent = found;
-    final opts =
-    TimetableHelper.extractStudentPhoneOptions(found);
-    _selectedStudentPhone =
-    opts.isNotEmpty ? opts.first.phone : '';
-    });
-    },
-    );
+            final studentDropdown = DropdownButtonFormField<String>(
+              key: ValueKey('st_pick_${activeClassFilter}_$activeKey'),
+              initialValue: filteredStudents.any((s) =>
+              '${s['code'] ?? s['massar']}_${s['full_name'] ?? s['name']}' ==
+                  activeKey)
+                  ? activeKey
+                  : null,
+              isExpanded: true,
+              dropdownColor: AppThemeHelper.surface(context),
+              style: TextStyle(
+                  color: AppThemeHelper.textPrimary(context), fontSize: 12),
+              decoration: InputDecoration(
+                labelText: 'التلميذ(ة) (${filteredStudents.length})',
+                labelStyle: TextStyle(
+                    color: AppThemeHelper.accentLink(context), fontSize: 11),
+                filled: true,
+                fillColor: AppThemeHelper.surface(context),
+                isDense: true,
+                contentPadding:
+                const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                border:
+                OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+              items: filteredStudents.map((st) {
+                final k =
+                    '${st['code'] ?? st['massar']}_${st['full_name'] ?? st['name']}';
+                final n = (st['full_name'] ?? st['name'] ?? '').toString();
+                final c = (st['class'] ?? '').toString();
+                return DropdownMenuItem<String>(
+                  value: k,
+                  child: Text('$n ($c)', overflow: TextOverflow.ellipsis),
+                );
+              }).toList(),
+              onChanged: (val) {
+                if (val == null) return;
+                final found = filteredStudents.firstWhere(
+                      (s) =>
+                  '${s['code'] ?? s['massar']}_${s['full_name'] ?? s['name']}' ==
+                      val,
+                );
+                setState(() {
+                  _selectedStudent = found;
+                  final opts =
+                  TimetableHelper.extractStudentPhoneOptions(found);
+                  _selectedStudentPhone =
+                  opts.isNotEmpty ? opts.first.phone : '';
+                });
+              },
+            );
 
-    if (isMobile) {
-    return Column(
-    children: [
-    searchField,
-    const SizedBox(height: 8),
-    Row(
-    children: [
-    Expanded(flex: 2, child: classDropdown),
-    const SizedBox(width: 8),
-    Expanded(flex: 3, child: studentDropdown),
-    ],
-    ),
-    ],
-    );
-    }
-    return Row(
-    children: [
-    Expanded(flex: 3, child: searchField),
-    const SizedBox(width: 8),
-    Expanded(flex: 2, child: classDropdown),
-    const SizedBox(width: 8),
-    Expanded(flex: 3, child: studentDropdown),
-    ],
-    );
-    },
-    ),
-    const SizedBox(height: 10),
+            if (isMobile) {
+              return Column(
+                children: [
+                  searchField,
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(flex: 2, child: classDropdown),
+                      const SizedBox(width: 8),
+                      Expanded(flex: 3, child: studentDropdown),
+                    ],
+                  ),
+                ],
+              );
+            }
+            return Row(
+              children: [
+                Expanded(flex: 3, child: searchField),
+                const SizedBox(width: 8),
+                Expanded(flex: 2, child: classDropdown),
+                const SizedBox(width: 8),
+                Expanded(flex: 3, child: studentDropdown),
+              ],
+            );
+          },
+        ),
+        const SizedBox(height: 10),
 
-    // بطاقة الجدول بعرض الشاشة الكامل 100%
-    Expanded(
-    child: Container(
-    width: double.infinity,
-    padding: const EdgeInsets.all(12),
-    decoration: BoxDecoration(
-    color: const Color(0xFF1F2937),
-    borderRadius: BorderRadius.circular(12),
-    ),
-    child: activeStudent == null
-    ? const Center(
-    child: Text('لا توجد بيانات تلاميذ مطابقة',
-    style: TextStyle(color: Colors.white70)),
-    )
-        : SingleChildScrollView(
-    child: Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-    Row(
-    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-    children: [
-    const Icon(Icons.person,
-    color: Color(0xFFA855F7), size: 20),
-    const SizedBox(width: 6),
-    Expanded(
-    child: Text(
-    'التلميذ(ة): $stName ($stClass)  |  مسار: $stCode',
-    style: const TextStyle(
-    color: Color(0xFFFDE047),
-    fontWeight: FontWeight.bold,
-    fontSize: 14),
-    ),
-    ),
-    if (_isSendingMedia)
-    const SizedBox(
-    width: 18,
-    height: 18,
-    child: CircularProgressIndicator(
-    strokeWidth: 2)),
-    ],
-    ),
-    const Divider(color: Color(0xFF374151)),
-    if (phoneOptions.isEmpty)
-    const Padding(
-    padding: EdgeInsets.only(bottom: 8),
-    child: Text(
-    '⚠️ لا يوجد رقم هاتف مسجل لولي أمر هذا التلميذ',
-    style: TextStyle(
-    color: Colors.orangeAccent, fontSize: 12),
-    ),
-    )
-    else
-    Padding(
-    padding: const EdgeInsets.only(bottom: 8),
-    child: Wrap(
-    spacing: 8,
-    runSpacing: 6,
-    crossAxisAlignment: WrapCrossAlignment.center,
-    children: [
-    const Text('📞 رقم الولي:',
-    style: TextStyle(
-    color: Colors.white70, fontSize: 12)),
-    ...phoneOptions.map((opt) {
-    final isSel =
-    _selectedStudentPhone == opt.phone;
-    return ChoiceChip(
-    label: Text('${opt.label}: ${opt.phone}',
-    style: TextStyle(
-    color: isSel
-    ? Colors.black
-        : Colors.white,
-    fontWeight: FontWeight.bold,
-    fontSize: 11.5)),
-    selected: isSel,
-    selectedColor: const Color(0xFF34D399),
-    backgroundColor: const Color(0xFF111827),
-    onSelected: (_) => setState(
-    () => _selectedStudentPhone = opt.phone),
-    );
-    }),
-    ],
-    ),
-    ),
-    _buildCleanActionButtons(
-    targetTitle: stClass,
-    headerLabel: 'جدول حصص التلميذ(ة) :',
-    studentName: stName,
-    isTeacher: false,
-    entries: classEntries,
-    selectedPhone: _selectedStudentPhone,
-    phoneOptions: phoneOptions,
-    recipientLabel: 'ولي أمر $stName',
-    ),
-    const SizedBox(height: 10),
-    _buildTimetableGrid(
-    entries: classEntries,
-    isTeacher: false,
-    ),
-    ],
-    ),
-    ),
-    ),
-    ),
-    ],
+        Expanded(
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: AppThemeHelper.surface(context),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: AppThemeHelper.border(context)),
+            ),
+            child: activeStudent == null
+                ? Center(
+              child: Text('لا توجد بيانات تلاميذ مطابقة',
+                  style: TextStyle(
+                      color: AppThemeHelper.textSecondary(context))),
+            )
+                : SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Icon(Icons.person,
+                          color: Color(0xFFA855F7), size: 20),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          'التلميذ(ة): $stName ($stClass)  |  مسار: $stCode',
+                          style: TextStyle(
+                              color: AppThemeHelper.accentTitle(context),
+                              fontWeight: FontWeight.bold,
+                              fontSize: 14),
+                        ),
+                      ),
+                      if (_isSendingMedia)
+                        const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                                strokeWidth: 2)),
+                    ],
+                  ),
+                  Divider(color: AppThemeHelper.border(context)),
+                  if (phoneOptions.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(
+                        '⚠️ لا يوجد رقم هاتف مسجل لولي أمر هذا التلميذ',
+                        style: TextStyle(
+                            color: light
+                                ? const Color(0xFFC2410C)
+                                : Colors.orangeAccent,
+                            fontSize: 12),
+                      ),
+                    )
+                  else
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text('📞 رقم الولي:',
+                              style: TextStyle(
+                                  color: AppThemeHelper.textSecondary(
+                                      context),
+                                  fontSize: 12)),
+                          ...phoneOptions.map((opt) {
+                            final isSel =
+                                _selectedStudentPhone == opt.phone;
+                            return ChoiceChip(
+                              label: Text('${opt.label}: ${opt.phone}',
+                                  style: TextStyle(
+                                      color: isSel
+                                          ? Colors.white
+                                          : AppThemeHelper.textPrimary(
+                                          context),
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 11.5)),
+                              selected: isSel,
+                              selectedColor: const Color(0xFF059669),
+                              backgroundColor:
+                              AppThemeHelper.cardMuted(context),
+                              onSelected: (_) => setState(
+                                      () => _selectedStudentPhone = opt.phone),
+                            );
+                          }),
+                        ],
+                      ),
+                    ),
+                  _buildCleanActionButtons(
+                    targetTitle: stClass,
+                    headerLabel: 'جدول حصص التلميذ(ة) :',
+                    studentName: stName,
+                    isTeacher: false,
+                    entries: classEntries,
+                    selectedPhone: _selectedStudentPhone,
+                    phoneOptions: phoneOptions,
+                    recipientLabel: 'ولي أمر $stName',
+                  ),
+                  const SizedBox(height: 10),
+                  _buildTimetableGrid(
+                    entries: classEntries,
+                    isTeacher: false,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -26411,15 +31433,16 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                   }
                 });
               },
-              style: const TextStyle(color: Colors.white, fontSize: 13),
+              style: TextStyle(
+                  color: AppThemeHelper.textPrimary(context), fontSize: 13),
               decoration: InputDecoration(
                 hintText: 'ابحث باسم القسم (${_allClasses.length} قسم)...',
-                hintStyle:
-                const TextStyle(color: Color(0xFFFDE047), fontSize: 12),
+                hintStyle: TextStyle(
+                    color: AppThemeHelper.textSecondary(context), fontSize: 12),
                 prefixIcon: const Icon(Icons.search,
                     color: Color(0xFF10B981), size: 20),
                 filled: true,
-                fillColor: const Color(0xFF1F2937),
+                fillColor: AppThemeHelper.surface(context),
                 isDense: true,
                 contentPadding:
                 const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
@@ -26432,17 +31455,17 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
               key: ValueKey('cls_dropdown_$activeClass'),
               initialValue: activeClass.isEmpty ? null : activeClass,
               isExpanded: true,
-              dropdownColor: const Color(0xFF111827),
-              style: const TextStyle(
-                  color: Colors.white,
+              dropdownColor: AppThemeHelper.surface(context),
+              style: TextStyle(
+                  color: AppThemeHelper.textPrimary(context),
                   fontSize: 13,
                   fontWeight: FontWeight.bold),
               decoration: InputDecoration(
                 labelText: 'اختر القسم (${filteredClasses.length})',
-                labelStyle:
-                const TextStyle(color: Color(0xFF38BDF8), fontSize: 11),
+                labelStyle: TextStyle(
+                    color: AppThemeHelper.accentLink(context), fontSize: 11),
                 filled: true,
-                fillColor: const Color(0xFF1F2937),
+                fillColor: AppThemeHelper.surface(context),
                 isDense: true,
                 contentPadding:
                 const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
@@ -26477,19 +31500,20 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
         ),
         const SizedBox(height: 10),
 
-        // بطاقة جدول القسم بعرض الشاشة الكامل 100%
         Expanded(
           child: Container(
             width: double.infinity,
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: const Color(0xFF1F2937),
+              color: AppThemeHelper.surface(context),
               borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: AppThemeHelper.border(context)),
             ),
             child: activeClass.isEmpty
-                ? const Center(
+                ? Center(
               child: Text('لا توجد أقسام مطابقة',
-                  style: TextStyle(color: Colors.white70)),
+                  style: TextStyle(
+                      color: AppThemeHelper.textSecondary(context))),
             )
                 : SingleChildScrollView(
               child: Column(
@@ -26502,8 +31526,8 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                     children: [
                       Text(
                         '🏫 جدول حصص القسم: $activeClass',
-                        style: const TextStyle(
-                            color: Color(0xFFFDE047),
+                        style: TextStyle(
+                            color: AppThemeHelper.accentTitle(context),
                             fontWeight: FontWeight.bold,
                             fontSize: 15),
                       ),
@@ -26529,13 +31553,15 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                         children: [
                           Checkbox(
                             value: _twoPerPageClass,
-                            activeColor: const Color(0xFF38BDF8),
+                            activeColor: const Color(0xFF0284C7),
                             onChanged: (v) => setState(
                                     () => _twoPerPageClass = v ?? false),
                           ),
-                          const Text('جدولين في A4',
+                          Text('جدولين في A4',
                               style: TextStyle(
-                                  color: Colors.white, fontSize: 12)),
+                                  color:
+                                  AppThemeHelper.textPrimary(context),
+                                  fontSize: 12)),
                         ],
                       ),
                       ElevatedButton.icon(
@@ -26577,7 +31603,7 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                       ),
                     ],
                   ),
-                  const Divider(color: Color(0xFF374151)),
+                  Divider(color: AppThemeHelper.border(context)),
                   _buildTimetableGrid(
                     entries: classEntries,
                     isTeacher: false,
@@ -26593,6 +31619,7 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
 
   // ==================== 2. الأساتذة (متجاوب للهاتف والحاسوب) ====================
   Widget _buildTeachersSplitSection() {
+    final bool light = AppThemeHelper.isLight(context);
     final filteredTeachers = _teacherQuery.trim().isEmpty
         ? _allTeachers
         : _allTeachers
@@ -26643,16 +31670,17 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                   }
                 });
               },
-              style: const TextStyle(color: Colors.white, fontSize: 13),
+              style: TextStyle(
+                  color: AppThemeHelper.textPrimary(context), fontSize: 13),
               decoration: InputDecoration(
                 hintText:
                 'ابحث باسم الأستاذ(ة) (${_allTeachers.length})...',
-                hintStyle:
-                const TextStyle(color: Color(0xFFFDE047), fontSize: 12),
+                hintStyle: TextStyle(
+                    color: AppThemeHelper.textSecondary(context), fontSize: 12),
                 prefixIcon: const Icon(Icons.search,
                     color: Color(0xFF10B981), size: 20),
                 filled: true,
-                fillColor: const Color(0xFF1F2937),
+                fillColor: AppThemeHelper.surface(context),
                 isDense: true,
                 contentPadding:
                 const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
@@ -26665,18 +31693,18 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
               key: ValueKey('teacher_dropdown_$activeTeacher'),
               initialValue: activeTeacher.isEmpty ? null : activeTeacher,
               isExpanded: true,
-              dropdownColor: const Color(0xFF111827),
-              style: const TextStyle(
-                  color: Colors.white,
+              dropdownColor: AppThemeHelper.surface(context),
+              style: TextStyle(
+                  color: AppThemeHelper.textPrimary(context),
                   fontSize: 13,
                   fontWeight: FontWeight.bold),
               decoration: InputDecoration(
                 labelText:
                 'اختر الأستاذ(ة) (${filteredTeachers.length})',
-                labelStyle:
-                const TextStyle(color: Color(0xFF38BDF8), fontSize: 11),
+                labelStyle: TextStyle(
+                    color: AppThemeHelper.accentLink(context), fontSize: 11),
                 filled: true,
-                fillColor: const Color(0xFF1F2937),
+                fillColor: AppThemeHelper.surface(context),
                 isDense: true,
                 contentPadding:
                 const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
@@ -26723,19 +31751,20 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
         ),
         const SizedBox(height: 10),
 
-        // بطاقة جدول الأستاذ بعرض الشاشة الكامل 100%
         Expanded(
           child: Container(
             width: double.infinity,
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: const Color(0xFF1F2937),
+              color: AppThemeHelper.surface(context),
               borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: AppThemeHelper.border(context)),
             ),
             child: activeTeacher.isEmpty
-                ? const Center(
+                ? Center(
               child: Text('لا يوجد أساتذة مطابقون',
-                  style: TextStyle(color: Colors.white70)),
+                  style: TextStyle(
+                      color: AppThemeHelper.textSecondary(context))),
             )
                 : SingleChildScrollView(
               child: Column(
@@ -26745,24 +31774,33 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       const Icon(Icons.school,
-                          color: Color(0xFF34D399), size: 20),
+                          color: Color(0xFF10B981), size: 20),
                       const SizedBox(width: 6),
                       Expanded(
                         child: Text(
                           'الأستاذ(ة): $activeTeacher  |  المادة: $teacherSubject (${teacherEntries.length}h)',
-                          style: const TextStyle(
-                              color: Color(0xFFFDE047),
+                          style: TextStyle(
+                              color: AppThemeHelper.accentTitle(context),
                               fontWeight: FontWeight.bold,
                               fontSize: 14),
                         ),
                       ),
-                      OutlinedButton.icon(
-                        onPressed: () => _showTeacherLeaveDialog(activeTeacher),
-                        icon: const Icon(Icons.event_busy, size: 15, color: Color(0xFFFCA5A5)),
-                        label: const Text('رخص الأستاذ', style: TextStyle(color: Color(0xFFFCA5A5), fontSize: 11.5)),
-                        style: OutlinedButton.styleFrom(
-                          side: const BorderSide(color: Color(0xFFEF4444)),
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      ElevatedButton.icon(
+                        onPressed: () =>
+                            _showTeacherLeaveDialog(activeTeacher),
+                        icon: const Icon(Icons.event_busy,
+                            size: 16, color: Colors.white),
+                        label: const Text('رخصة',
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold)),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFFDC2626),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 8),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8)),
                         ),
                       ),
                       const SizedBox(width: 6),
@@ -26775,39 +31813,61 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                     ],
                   ),
                   Builder(builder: (_) {
-                    final todayStr = DateFormat('yyyy-MM-dd').format(DateTime.now());
-                    final leaveReason = TeacherLeaveService.getLeaveReasonOnDate(activeTeacher, todayStr);
-                    if (leaveReason == null) return const SizedBox.shrink();
+                    final selDateStr =
+                    DateFormat('yyyy-MM-dd').format(_selectedWeekDate);
+                    final leaveReason =
+                    TeacherLeaveService.getLeaveReasonOnDate(
+                        activeTeacher, selDateStr);
+                    if (leaveReason == null) {
+                      return const SizedBox.shrink();
+                    }
                     return Container(
                       margin: const EdgeInsets.only(top: 6),
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 6),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF7F1D1D).withValues(alpha: 0.45),
+                        color: light
+                            ? const Color(0xFFFEE2E2)
+                            : const Color(0xFF7F1D1D)
+                            .withValues(alpha: 0.45),
                         borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: const Color(0xFFEF4444)),
+                        border:
+                        Border.all(color: const Color(0xFFEF4444)),
                       ),
                       child: Row(
                         children: [
-                          const Icon(Icons.warning_amber_rounded, color: Color(0xFFFCA5A5), size: 16),
+                          Icon(Icons.warning_amber_rounded,
+                              color: light
+                                  ? const Color(0xFFDC2626)
+                                  : const Color(0xFFFCA5A5),
+                              size: 16),
                           const SizedBox(width: 6),
                           Expanded(
                             child: Text(
-                              'الأستاذ(ة) $leaveReason اليوم ($todayStr)',
-                              style: const TextStyle(color: Color(0xFFFECACA), fontSize: 12, fontWeight: FontWeight.bold),
+                              'الأستاذ(ة) في رخصة ($leaveReason) بتاريخ ($selDateStr)',
+                              style: TextStyle(
+                                  color: light
+                                      ? const Color(0xFF7F1D1D)
+                                      : const Color(0xFFFECACA),
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold),
                             ),
                           ),
                         ],
                       ),
                     );
                   }),
-                  const Divider(color: Color(0xFF374151)),
+                  Divider(color: AppThemeHelper.border(context)),
                   if (teacherPhones.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.only(bottom: 8),
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
                       child: Text(
                         '⚠️ رقم هاتف الأستاذ غير مسجل في ملف الأطر (يمكنك تحديث البيانات من زر 🔄 أعلى اليسار)',
                         style: TextStyle(
-                            color: Colors.orangeAccent, fontSize: 11.5),
+                            color: light
+                                ? const Color(0xFFC2410C)
+                                : Colors.orangeAccent,
+                            fontSize: 11.5),
                       ),
                     )
                   else
@@ -26818,9 +31878,11 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                         runSpacing: 6,
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          const Text('📞 هاتف الأستاذ(ة):',
+                          Text('📞 هاتف الأستاذ(ة):',
                               style: TextStyle(
-                                  color: Colors.white70, fontSize: 12)),
+                                  color: AppThemeHelper.textSecondary(
+                                      context),
+                                  fontSize: 12)),
                           ...teacherPhones.map((opt) {
                             final isSel =
                                 _selectedTeacherPhone == opt.phone;
@@ -26828,13 +31890,15 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                               label: Text('${opt.label}: ${opt.phone}',
                                   style: TextStyle(
                                       color: isSel
-                                          ? Colors.black
-                                          : Colors.white,
+                                          ? Colors.white
+                                          : AppThemeHelper.textPrimary(
+                                          context),
                                       fontWeight: FontWeight.bold,
                                       fontSize: 11.5)),
                               selected: isSel,
-                              selectedColor: const Color(0xFF34D399),
-                              backgroundColor: const Color(0xFF111827),
+                              selectedColor: const Color(0xFF059669),
+                              backgroundColor:
+                              AppThemeHelper.cardMuted(context),
                               onSelected: (_) => setState(() =>
                               _selectedTeacherPhone = opt.phone),
                             );
@@ -26861,13 +31925,15 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                         children: [
                           Checkbox(
                             value: _twoPerPageTeacher,
-                            activeColor: const Color(0xFF38BDF8),
+                            activeColor: const Color(0xFF0284C7),
                             onChanged: (v) => setState(
                                     () => _twoPerPageTeacher = v ?? false),
                           ),
-                          const Text('جدولين في A4',
+                          Text('جدولين في A4',
                               style: TextStyle(
-                                  color: Colors.white, fontSize: 12)),
+                                  color:
+                                  AppThemeHelper.textPrimary(context),
+                                  fontSize: 12)),
                         ],
                       ),
                       ElevatedButton.icon(
@@ -26922,7 +31988,6 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
       ],
     );
   }
-
   // ==================== 3. القاعات والدعم ====================
   Widget _buildRoomsAndSupportSection() {
     return Container(
@@ -27559,10 +32624,26 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                             color: Colors.white,
                             fontWeight: FontWeight.bold,
                             fontSize: 12)),
-                    subtitle: Text(
-                      phones.isNotEmpty
-                          ? '📱 ${phones.first.phone}  |  القاعة: ${e.room}'
-                          : 'القاعة: ${e.room}',
+                    subtitle: phones.isNotEmpty
+                        ? Wrap(
+                      spacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        const Text('📱 ', style: TextStyle(color: Color(0xFF38BDF8), fontSize: 11)),
+                        SmartPhoneText(
+                          phone: phones.first.phone,
+                          copyLabel: 'هاتف ${e.teacher}',
+                          style: const TextStyle(
+                            color: Color(0xFF38BDF8),
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        Text('|  القاعة: ${e.room}', style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 11)),
+                      ],
+                    )
+                        : Text(
+                      'القاعة: ${e.room}',
                       style: const TextStyle(
                           color: Color(0xFF38BDF8), fontSize: 11),
                     ),
@@ -28490,16 +33571,28 @@ class _TimetablePortalPageState extends State<TimetablePortalPage>
                     child: ListTile(
                       dense: true,
                       title: Text('$tName ($subj)', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12.5)),
-                      subtitle: Text('$badgeText\n☀️ الصباح: ${fmt(mList)}\n🌙 المساء: ${fmt(eList)}', style: TextStyle(color: badgeColor, fontSize: 11, height: 1.35)),
-                      trailing: phone.isEmpty ? null : Wrap(
-                        spacing: 2,
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          IconButton(icon: const Icon(Icons.phone, color: Color(0xFF38BDF8), size: 18), onPressed: () {
-                            final c = _normalizeMoroccanPhone(phone);
-                            if (c.isNotEmpty) launchUrl(Uri(scheme: 'tel', path: c));
-                          }),
-                          IconButton(icon: const Icon(Icons.chat, color: Color(0xFF25D366), size: 18), onPressed: () => _launchWhatsApp(phone, 'السلام عليكم أستاذ(ة) $tName، ')),
+                          Text('$badgeText\n☀️ الصباح: ${fmt(mList)}\n🌙 المساء: ${fmt(eList)}', style: TextStyle(color: badgeColor, fontSize: 11, height: 1.35)),
+                          if (phone.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 2),
+                              child: SmartPhoneText(
+                                phone: phone,
+                                copyLabel: 'هاتف $tName',
+                                style: const TextStyle(
+                                  color: Color(0xFF38BDF8),
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
                         ],
+                      ),
+                      trailing: phone.isEmpty ? null : IconButton(
+                        icon: const Icon(Icons.chat, color: Color(0xFF25D366), size: 18),
+                        onPressed: () => _launchWhatsApp(phone, 'السلام عليكم أستاذ(ة) $tName، '),
                       ),
                     ),
                   );
@@ -28545,6 +33638,10 @@ class _DocumentGeneratorPortalPageState
     'الثانية بكالوريا',
   };
   final Set<String> _expandedWeeklyStreams = {};
+  final Set<String> _suspendedStudentsNames = {};
+  final TextEditingController _suspendedSearchController = TextEditingController();
+  final FocusNode _suspendedSearchFocusNode = FocusNode();
+  String _suspendedSearchQuery = '';
 
   final Set<String> _expandedCategories = {'التقارير واللوائح'};
   final List<dynamic> _selectedStudents = [];
@@ -28773,9 +33870,11 @@ int? _overrideNumExams; // null = تلقائي من النموذج المستو�
   _aiReportBodyController.dispose();
 
   _docSearchController.dispose();
-    _studentSearchController.dispose();
-    _studentSearchFocusNode.dispose();
-    _customTitleController.dispose();
+  _studentSearchController.dispose();
+  _studentSearchFocusNode.dispose();
+  _customTitleController.dispose();
+  _suspendedSearchController.dispose();
+  _suspendedSearchFocusNode.dispose();
 
     super.dispose();
   }
@@ -28845,8 +33944,11 @@ int? _overrideNumExams; // null = تلقائي من النموذج المستو�
       ),
     );
   }
-
-  List<String> _getTeachersForClassAndDate(String clsFilter, DateTime date) {
+  List<String> _getTeachersForClassAndDate(
+      String clsFilter,
+      DateTime date, {
+        bool filterByDay = true,
+      }) {
     final Set<String> allTeachers = {};
     for (var p in globalProfsRows) {
       final t = (p['اسم الاستاذ'] ??
@@ -28857,15 +33959,47 @@ int? _overrideNumExams; // null = تلقائي من النموذج المستو�
           '')
           .toString()
           .trim();
-      if (t.isNotEmpty && t != 'null') allTeachers.add(t);
+      if (t.isNotEmpty && t != 'null' && t != '-') allTeachers.add(t);
     }
     for (var r in globalTimetableRows) {
       final t =
       (r['Teachers'] ?? r['teacher'] ?? r['اسم الاستاذ'] ?? '').toString().trim();
-      if (t.isNotEmpty && t != 'null') allTeachers.add(t);
+      if (t.isNotEmpty && t != 'null' && t != '-') allTeachers.add(t);
     }
 
-    String effectiveClass = clsFilter != 'الكل' ? clsFilter.trim() : '';
+    final bool isAllClasses = clsFilter.trim().isEmpty || clsFilter == 'الكل';
+
+    if (!filterByDay) {
+      if (isAllClasses) return allTeachers.toList()..sort();
+      final Set<String> classTeachers = {};
+      final String targetCls = clsFilter.trim().toUpperCase();
+      for (var row in globalTimetableRows) {
+        final rClass = (row['Students Sets'] ??
+            row['class'] ??
+            row['القسم'] ??
+            row['classe'] ??
+            '')
+            .toString()
+            .trim()
+            .toUpperCase();
+        final rTeacher = (row['Teachers'] ??
+            row['teacher'] ??
+            row['اسم الاستاذ'] ??
+            row['الأستاذ'] ??
+            '')
+            .toString()
+            .trim();
+        if (rClass == targetCls &&
+            rTeacher.isNotEmpty &&
+            rTeacher != 'null' &&
+            rTeacher != '-') {
+          classTeachers.add(rTeacher);
+        }
+      }
+      return classTeachers.toList()..sort();
+    }
+
+    String effectiveClass = !isAllClasses ? clsFilter.trim() : '';
     if (effectiveClass.isEmpty && _selectedStudents.isNotEmpty) {
       final firstSt =
       Map<String, dynamic>.from(_selectedStudents.first as Map);
@@ -29239,53 +34373,72 @@ int? _overrideNumExams; // null = تلقائي من النموذج المستو�
           int.tryParse('${model?['num_exams'] ?? ''}') ?? 4;
       final int numExams = (_overrideNumExams ?? modelExams).clamp(1, 6);
 
+      final String clsNormKey = cls.trim().toUpperCase().replaceAll(RegExp(r'\s+'), '');
       final List<dynamic> students = isBlank
-      ? []
+          ? []
           : globalStudentsData
-          .where((s) => (s['class'] ?? '').toString().trim() == cls)
+          .where((s) =>
+      (s['class'] ?? '').toString().trim().toUpperCase().replaceAll(RegExp(r'\s+'), '') == clsNormKey)
           .map((s) {
-      final m = Map<String, dynamic>.from(s as Map);
-      final String code =
-      (m['code'] ?? m['massar'] ?? '').toString().trim();
-      final String name = _extractStudentFullName(m);
-      List<String> scores = [];
-      String avg = '';
+        final m = Map<String, dynamic>.from(s as Map);
+        final String code = (m['code'] ?? m['massar'] ?? '').toString().trim().toUpperCase();
+        final String name = _extractStudentFullName(m);
+        final List<String> scores = List<String>.filled(numExams, '');
+        String avg = '';
 
-      if (_autoFillNotes) {
-      final String normName = _normText(name);
-      final String normSubj = _normText(subj);
-      Map<dynamic, dynamic>? matched;
-      for (final n in globalNotesRows) {
-      if (n is! Map) continue;
-      final nCode = (n['code'] ?? '').toString().trim();
-      final nName = _normText((n['name'] ?? '').toString());
-      final nSubj = _normText((n['subject'] ?? '').toString());
-      final nSem = (n['semester'] ?? '').toString().trim();
-      final bool stMatch =
-      (code.isNotEmpty && nCode == code) ||
-      (normName.isNotEmpty && nName == normName);
-      final bool subjMatch = normSubj.isNotEmpty &&
-      (nSubj == normSubj ||
-      nSubj.contains(normSubj) ||
-      normSubj.contains(nSubj));
-      final bool semMatch = nSem.isEmpty ||
-      nSem.contains(_notesSemester) ||
-      _notesSemester.contains(nSem);
-      if (stMatch && subjMatch && semMatch) {
-      matched = n;
-      break;
-      }
-      }
-      if (matched != null) {
-      if (matched['exam_scores'] is List) {
-      scores = (matched['exam_scores'] as List)
-          .map((e) => e.toString())
-          .toList();
-      }
-      avg = (matched['note'] ?? '').toString().trim();
-      }
-      }
-      return {'name': name, 'scores': scores, 'avg': avg};
+        if (_autoFillNotes) {
+          final String normName = _normText(name);
+          final String normSubj = _normText(subj);
+          for (final n in globalNotesRows) {
+            if (n is! Map) continue;
+            final nCode = (n['code'] ?? '').toString().trim().toUpperCase();
+            final nName = _normText((n['name'] ?? '').toString());
+            final nSubjRaw = (n['subject'] ?? '').toString().trim();
+            final nSubj = _normText(nSubjRaw);
+            final nSem = (n['semester'] ?? '').toString().trim();
+            final bool stMatch = (code.isNotEmpty && nCode == code) ||
+                (normName.isNotEmpty && nName == normName);
+            final bool subjMatch = normSubj.isNotEmpty &&
+                (_areSubjectsMatching(subj, nSubjRaw) ||
+                    nSubj == normSubj ||
+                    nSubj.contains(normSubj) ||
+                    normSubj.contains(nSubj));
+            final bool semMatch = nSem.isEmpty ||
+                nSem.contains(_notesSemester) ||
+                _notesSemester.contains(nSem);
+            if (!stMatch || !subjMatch || !semMatch) continue;
+
+            if (n['exam_scores'] is List) {
+              final List rawSc = n['exam_scores'] as List;
+              for (int k = 0; k < rawSc.length && k < numExams; k++) {
+                final sv = rawSc[k].toString().trim();
+                if (sv.isNotEmpty) scores[k] = sv;
+              }
+              final candidateAvg = (n['note'] ?? '').toString().trim();
+              if (candidateAvg.isNotEmpty) avg = candidateAvg;
+            } else {
+              final singleNote = (n['note'] ?? '').toString().trim();
+              if (singleNote.isNotEmpty) {
+                final exIdx = ((int.tryParse('${n['exam_number'] ?? 1}') ?? 1) - 1).clamp(0, numExams - 1);
+                scores[exIdx] = singleNote;
+              }
+            }
+          }
+
+          final filledNums = scores
+              .map((sv) => double.tryParse(sv.replaceAll(',', '.')))
+              .whereType<double>()
+              .toList();
+          if (filledNums.length > 1) {
+            if (avg.isEmpty) {
+              final sum = filledNums.reduce((a, b) => a + b);
+              avg = (sum / filledNums.length).toStringAsFixed(2).replaceAll('.', ',');
+            }
+          } else {
+            avg = '';
+          }
+        }
+        return {'name': name, 'scores': scores, 'avg': avg};
       })
           .toList();
 
@@ -29606,7 +34759,7 @@ int? _overrideNumExams; // null = تلقائي من النموذج المستو�
       final String suffix = effectiveBlank
           ? 'نموذج_فارغ'
           : (sortedClasses.length == 1
-          ? sortedClasses.first.replaceAll(RegExp(r'\s+'), '_')
+          ? sortedClasses.first.replaceAll(RegExp(r'[\\/*?:"<>|\s]+'), '_')
           : 'أقسام_${sortedClasses.length}');
       final String fileName = '${safeFileTitle}_$suffix.pdf';
 
@@ -29735,7 +34888,8 @@ int? _overrideNumExams; // null = تلقائي من النموذج المستو�
       return;
     }
 
-    final String manualTitle = (_selectedDocType == 'student_list_sheet' &&
+    final String manualTitle = ((_selectedDocType == 'student_list_sheet' ||
+        _selectedDocType == 'attendance_list_sheet') &&
         _customTitleController.text.trim().isNotEmpty)
         ? _customTitleController.text.trim()
         : cleanTitle;
@@ -29817,6 +34971,16 @@ int? _overrideNumExams; // null = تلقائي من النموذج المستو�
         return m;
       }).toList();
 
+      final bool keepStudentInfoWhenBlank = const {
+        'absence_notice',
+        'non_attendance_notice',
+        'interruption_notice',
+        'strikeoff_notice',
+        'ponctuality_notice',
+        'good_behavior_notice',
+        'dropout_parent_consent',
+      }.contains(_selectedDocType);
+
       await WeeklyAbsenceBridgeService.generateAdminDocumentPdf(
         actionType: _selectedDocType,
         docTitle: manualTitle,
@@ -29824,7 +34988,7 @@ int? _overrideNumExams; // null = تلقائي من النموذج المستو�
         extraData: {
           'is_blank': isBlank,
           'custom_list_title': manualTitle,
-          'students': isBlank ? [] : enrichedStudents,
+          'students': (isBlank && !keepStudentInfoWhenBlank) ? [] : enrichedStudents,
           'selected_class':
           _selectedClass == 'الكل' ? firstClass : _selectedClass,
           'teacher': _selectedTeacher,
@@ -29928,6 +35092,7 @@ int? _overrideNumExams; // null = تلقائي من النموذج المستو�
         action: 'generate',
         templateType: isCustom ? 'custom' : 'standard',
         outputPdfPath: outputPath,
+        suspendedNames: _suspendedStudentsNames.toList(),
       );
       if (!isCancelled && mounted) {
         Navigator.of(context, rootNavigator: true).pop();
@@ -30302,6 +35467,139 @@ ${historySamples.isNotEmpty ? 'أسلوب وتراكمات تقارير المؤ
           ),
         ],
       ],
+    );
+  }
+
+  Widget _buildSuspendedStudentsPanel() {
+    final List<dynamic> pool = globalStudentsData.where((raw) {
+      if (raw is! Map) return false;
+      final cls = (raw['class'] ?? '').toString().trim();
+      if (_selectedWeeklyClasses.isNotEmpty && !_selectedWeeklyClasses.contains(cls)) {
+        return false;
+      }
+      if (_suspendedSearchQuery.trim().isEmpty) return true;
+      final q = _normText(_suspendedSearchQuery);
+      final nm = _normText((raw['full_name'] ?? raw['name'] ?? '').toString());
+      final cd = _normText((raw['code'] ?? raw['massar'] ?? '').toString());
+      return nm.contains(q) || cd.contains(q);
+    }).toList();
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF111827),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: const Color(0xFFF59E0B).withValues(alpha: 0.7)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.pause_circle_filled, color: Color(0xFFF59E0B), size: 17),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'موقوف للتسوية (${_suspendedStudentsNames.length})',
+                  style: const TextStyle(color: Color(0xFFFDE047), fontWeight: FontWeight.bold, fontSize: 12),
+                ),
+              ),
+              if (_suspendedStudentsNames.isNotEmpty)
+                TextButton(
+                  style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 6), minimumSize: const Size(0, 24)),
+                  onPressed: () => setState(() => _suspendedStudentsNames.clear()),
+                  child: const Text('تفريغ', style: TextStyle(color: Color(0xFFF87171), fontSize: 11)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          TextField(
+            controller: _suspendedSearchController,
+            focusNode: _suspendedSearchFocusNode,
+            style: const TextStyle(color: Colors.white, fontSize: 12),
+            decoration: InputDecoration(
+              labelText: 'موقوف للتسوية — ابحث بالاسم واضغط Space للإضافة الفورية',
+              labelStyle: const TextStyle(color: Colors.white70, fontSize: 11),
+              prefixIcon: const Icon(Icons.search, color: Color(0xFFF59E0B), size: 18),
+              filled: true,
+              fillColor: const Color(0xFF1F2937),
+              isDense: true,
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+            ),
+            onChanged: (val) {
+              if (val.endsWith(' ') && val.trim().isNotEmpty) {
+                final q = _normText(val.trim());
+                final match = globalStudentsData.firstWhere(
+                      (raw) {
+                    if (raw is! Map) return false;
+                    final cls = (raw['class'] ?? '').toString().trim();
+                    if (_selectedWeeklyClasses.isNotEmpty && !_selectedWeeklyClasses.contains(cls)) {
+                      return false;
+                    }
+                    final nm = _normText((raw['full_name'] ?? raw['name'] ?? '').toString());
+                    final cd = _normText((raw['code'] ?? raw['massar'] ?? '').toString());
+                    return nm.contains(q) || cd.contains(q);
+                  },
+                  orElse: () => null,
+                );
+                if (match is Map) {
+                  final fullName = (match['full_name'] ?? match['name'] ?? '').toString().trim();
+                  if (fullName.isNotEmpty) {
+                    setState(() {
+                      _suspendedStudentsNames.add(fullName);
+                      _suspendedSearchQuery = '';
+                      _suspendedSearchController.clear();
+                    });
+                    _suspendedSearchFocusNode.requestFocus();
+                    return;
+                  }
+                }
+              }
+              setState(() => _suspendedSearchQuery = val.trim());
+            },
+          ),
+          if (_suspendedSearchQuery.isNotEmpty && pool.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: pool.take(6).map((st) {
+                final m = Map<String, dynamic>.from(st as Map);
+                final nm = (m['full_name'] ?? m['name'] ?? '').toString().trim();
+                final cls = (m['class'] ?? '').toString().trim();
+                return ActionChip(
+                  backgroundColor: const Color(0xFF374151),
+                  label: Text('$nm ($cls)', style: const TextStyle(color: Colors.white, fontSize: 10.5)),
+                  onPressed: () {
+                    setState(() {
+                      _suspendedStudentsNames.add(nm);
+                      _suspendedSearchQuery = '';
+                      _suspendedSearchController.clear();
+                    });
+                    _suspendedSearchFocusNode.requestFocus();
+                  },
+                );
+              }).toList(),
+            ),
+          ],
+          if (_suspendedStudentsNames.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: _suspendedStudentsNames.map((nm) {
+                return Chip(
+                  backgroundColor: const Color(0xFFE5E7EB),
+                  label: Text('* $nm', style: const TextStyle(color: Colors.black, fontSize: 10.5, fontWeight: FontWeight.bold)),
+                  deleteIconColor: const Color(0xFFB91C1C),
+                  onDeleted: () => setState(() => _suspendedStudentsNames.remove(nm)),
+                );
+              }).toList(),
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -31415,7 +36713,8 @@ ${historySamples.isNotEmpty ? 'أسلوب وتراكمات تقارير المؤ
     final filteredStudents =
     _filterStudentsList(_studentSearchQuery, safeSelectedClass);
 
-    final bool isStudentList = (_selectedDocType == 'student_list_sheet');
+    final bool isStudentList = (_selectedDocType == 'student_list_sheet' ||
+        _selectedDocType == 'attendance_list_sheet');
     final bool isWeeklyGeneral = (_selectedDocType == 'weekly_absence_general');
     final bool isWeeklyCustom = (_selectedDocType == 'weekly_absence_custom');
     final bool isWeeklyAbsence = isWeeklyGeneral || isWeeklyCustom;
@@ -31451,43 +36750,21 @@ ${historySamples.isNotEmpty ? 'أسلوب وتراكمات تقارير المؤ
       child: Scaffold(
         bottomNavigationBar: Container(
           padding: const EdgeInsets.all(10),
-          color: const Color(0xFF111827),
+          color: AppThemeHelper.surfaceAlt(context),
           child: Row(
             children: [
               Expanded(
                 child: ElevatedButton.icon(
-                  onPressed: () {
-                    showDialog(
-                      context: context,
-                      builder: (ctx) => Directionality(
-                        textDirection: TextDirection.rtl,
-                        child: AlertDialog(
-                          backgroundColor: const Color(0xFF1F2937),
-                          title: const Text('دليل بوابة مولد الوثائق',
-                              style: TextStyle(color: Color(0xFF38BDF8))),
-                          content: const Text(
-                            'اختر المجلد ثم الوثيقة، وحدد الأقسام أو التلاميذ (أو اضغط مسافة Space للإضافة التلقائية) واضغط استخراج PDF أو نموذج فارغ.',
-                            style:
-                            TextStyle(color: Colors.white, fontSize: 12),
-                          ),
-                          actions: [
-                            TextButton(
-                                onPressed: () => Navigator.pop(ctx),
-                                child: const Text('إغلاق'))
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                  icon: const Icon(Icons.menu_book,
+                  onPressed: () => openAppDocumentsFolder(context),
+                  icon: const Icon(Icons.folder_open,
                       size: 14, color: Colors.white),
-                  label: const Text('الدليل',
+                  label: const Text('مجلد الوثائق',
                       style: TextStyle(
                           color: Colors.white,
                           fontSize: 10,
                           fontWeight: FontWeight.bold)),
                   style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF2563EB),
+                      backgroundColor: const Color(0xFF0D9488),
                       padding: const EdgeInsets.symmetric(vertical: 8)),
                 ),
               ),
@@ -31531,8 +36808,7 @@ ${historySamples.isNotEmpty ? 'أسلوب وتراكمات تقارير المؤ
                   ),
                 ),
               ),
-
-    const SizedBox(width: 4),
+              const SizedBox(width: 4),
               Expanded(
                 child: ElevatedButton.icon(
                   onPressed: _showGeneratedDocumentsLog,
@@ -31551,14 +36827,9 @@ ${historySamples.isNotEmpty ? 'أسلوب وتراكمات تقارير المؤ
             ],
           ),
         ),
-
         body: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              colors: [Color(0xFF1E1B4B), Color(0xFF111827)],
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-            ),
+          decoration: BoxDecoration(
+            gradient: AppThemeHelper.pageGradient(context),
           ),
           child: Padding(
             padding: const EdgeInsets.all(10),
@@ -31777,6 +37048,11 @@ ${historySamples.isNotEmpty ? 'أسلوب وتراكمات تقارير المؤ
                           setState(() {
                             _selectedDocType = type;
                             _expandedCategories.add(categoryName);
+                            if (_selectedDocType == 'attendance_list_sheet') {
+                              _customTitleController.text = 'لائحة الحاضرون';
+                            } else if (_selectedDocType == 'student_list_sheet') {
+                              _customTitleController.text = 'لائحة التلاميذ';
+                            }
                             if (_selectedDocType == 'teacher_gradebook') {
                               _gradebookIsGeneral = true;
                               _overrideNumExams = 4;
@@ -31903,13 +37179,20 @@ ${historySamples.isNotEmpty ? 'أسلوب وتراكمات تقارير المؤ
                               ),
                             ],
                           ),
-                          if (isMobile)
-                            _buildHierarchicalWeeklyClassesSelector(allClasses)
-                          else
+                          if (isMobile) ...[
+                            _buildHierarchicalWeeklyClassesSelector(allClasses),
+                            const SizedBox(height: 8),
+                            _buildSuspendedStudentsPanel(),
+                          ] else
                             Expanded(
                               child: SingleChildScrollView(
-                                child: _buildHierarchicalWeeklyClassesSelector(
-                                    allClasses),
+                                child: Column(
+                                  children: [
+                                    _buildHierarchicalWeeklyClassesSelector(allClasses),
+                                    const SizedBox(height: 8),
+                                    _buildSuspendedStudentsPanel(),
+                                  ],
+                                ),
                               ),
                             ),
                           const SizedBox(height: 8),
@@ -32096,9 +37379,12 @@ ${historySamples.isNotEmpty ? 'أسلوب وتراكمات تقارير المؤ
                       if (needsTeacher) ...[
                       Builder(
                       builder: (_) {
-                      final availableTeachers =
-                      _getTeachersForClassAndDate(
-                      safeSelectedClass, _noticeDate);
+                        final availableTeachers =
+                        _getTeachersForClassAndDate(
+                          safeSelectedClass,
+                          _noticeDate,
+                          filterByDay: !isZeroGrade,
+                        );
                       final validTeacher =
                       (_selectedTeacher.isNotEmpty &&
                       availableTeachers
@@ -32397,6 +37683,40 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
   String _sessionKey([String? cls, DateTime? dt]) =>
       '${cls ?? _selectedClass}__${_dateKey(dt ?? _selectedDate)}';
 
+  String _weekdayToEngKey(DateTime dt) {
+    if (dt.weekday >= DateTime.monday && dt.weekday <= DateTime.saturday) {
+      return _dayEngOrder[dt.weekday - 1];
+    }
+    return '';
+  }
+
+  List<int> _getActiveDaySlots([String? cls, DateTime? dt]) {
+    final targetClass = cls ?? _selectedClass;
+    final targetDate = dt ?? _selectedDate;
+    final dayKey = _weekdayToEngKey(targetDate);
+    if (dayKey.isEmpty) return [];
+
+    final sched = _getClassTimetableSlotsByDay(targetClass);
+    final bool hasClassTimetable = sched.values.any((list) => list.isNotEmpty);
+    if (!hasClassTimetable) {
+      return const [0, 1, 2, 3, 4, 5, 6, 7];
+    }
+    return sched[dayKey] ?? const [];
+  }
+
+  void _ensureValidTargetPeriod(List<int> activeSlots) {
+    if (activeSlots.isEmpty) {
+      _targetPeriod = '0';
+      return;
+    }
+    if (_targetPeriod == 'MORNING' && activeSlots.any((h) => h < 4)) return;
+    if (_targetPeriod == 'AFTERNOON' && activeSlots.any((h) => h >= 4)) return;
+    if (_targetPeriod == 'FULLDAY') return;
+    final pInt = int.tryParse(_targetPeriod);
+    if (pInt != null && activeSlots.contains(pInt)) return;
+    _targetPeriod = '${activeSlots.first}';
+  }
+
   List<String> _classesForNiveau(String niv) {
     final classes = globalStudentsData
         .map((s) => (s['class'] ?? s['classe'] ?? '').toString().trim())
@@ -32418,11 +37738,12 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
         'مؤسسة تعليمية';
     final storageKey = '${_schoolCode}_$_adminPhone';
 
-    // تحميل سريع من التخزين المحلي إذا كانت الذاكرة فارغة
     if (globalStudentsData.isEmpty) {
       final rawSt = prefs.getString('saved_students_db_$storageKey');
       if (rawSt != null) {
-        try { globalStudentsData = jsonDecode(rawSt); } catch (_) {}
+        try {
+          globalStudentsData = jsonDecode(rawSt);
+        } catch (_) {}
       }
     }
     if (globalTuteursDb.isEmpty) {
@@ -32438,14 +37759,17 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
     if (globalTimetableRows.isEmpty) {
       final rawTt = prefs.getString('saved_timetable_data');
       if (rawTt != null) {
-        try { globalTimetableRows = jsonDecode(rawTt); } catch (_) {}
+        try {
+          globalTimetableRows = jsonDecode(rawTt);
+        } catch (_) {}
       }
     }
 
-    // تحميل سجلات الغياب المحفوظة محلياً
     final rawRec = prefs.getString('${_storageKey}_$_schoolCode');
     if (rawRec != null && rawRec.isNotEmpty) {
-      try { _savedRecords = Map<String, dynamic>.from(jsonDecode(rawRec)); } catch (_) {}
+      try {
+        _savedRecords = Map<String, dynamic>.from(jsonDecode(rawRec));
+      } catch (_) {}
     }
 
     final initialClasses = _classesForNiveau(_selectedNiveau);
@@ -32462,10 +37786,11 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
     _loadCurrentSession();
     if (mounted) setState(() => _isLoading = false);
 
-    // تحديث صامت في الخلفية من ScalableSchoolCloudService بدون تعطيل الواجهة
     if (globalStudentsData.isEmpty && _schoolCode.isNotEmpty) {
       try {
-        final cloud = await ScalableSchoolCloudService.loadAllBaseDataPartitioned(_schoolCode);
+        final cloud =
+        await ScalableSchoolCloudService.loadAllBaseDataPartitioned(
+            _schoolCode);
         if (cloud is Map && cloud.isNotEmpty && mounted) {
           final st = List<dynamic>.from(cloud['students'] ?? []);
           if (st.isNotEmpty) globalStudentsData = st;
@@ -32478,7 +37803,9 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
           }
           setState(() {
             final cls = _classesForNiveau(_selectedNiveau);
-            if (_selectedClass.isEmpty && cls.isNotEmpty) _selectedClass = cls.first;
+            if (_selectedClass.isEmpty && cls.isNotEmpty) {
+              _selectedClass = cls.first;
+            }
             _loadCurrentSession();
           });
         }
@@ -32491,18 +37818,22 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
       _currentRows = [];
       return;
     }
+    final activeSlots = _getActiveDaySlots();
+    _ensureValidTargetPeriod(activeSlots);
+
     final list = globalStudentsData
         .where((s) =>
-            (s['class'] ?? s['classe'] ?? '').toString().trim() == _selectedClass)
+    (s['class'] ?? s['classe'] ?? '').toString().trim() ==
+        _selectedClass)
         .map((s) => Map<String, dynamic>.from(s as Map))
         .toList()
-      ..sort((a, b) =>
-          (a['name'] ?? a['full_name'] ?? '')
-              .toString()
-              .compareTo((b['name'] ?? b['full_name'] ?? '').toString()));
+      ..sort((a, b) => (a['name'] ?? a['full_name'] ?? '')
+          .toString()
+          .compareTo((b['name'] ?? b['full_name'] ?? '').toString()));
 
     final existingSession = _savedRecords[_sessionKey()];
-    final List savedList = (existingSession is Map && existingSession['students'] is List)
+    final List savedList =
+    (existingSession is Map && existingSession['students'] is List)
         ? existingSession['students'] as List
         : [];
 
@@ -32513,12 +37844,12 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
       final name = (st['name'] ?? st['full_name'] ?? '').toString().trim();
       final tut = globalTuteursDb[code] ?? {};
       final rawPhone = (tut['tuteur_phone'] ??
-              st['tuteur_phone'] ??
-              tut['father_phone'] ??
-              st['father_phone'] ??
-              tut['mother_phone'] ??
-              st['mother_phone'] ??
-              '')
+          st['tuteur_phone'] ??
+          tut['father_phone'] ??
+          st['father_phone'] ??
+          tut['mother_phone'] ??
+          st['mother_phone'] ??
+          '')
           .toString();
       final phones = extractPhoneNumbers(rawPhone);
 
@@ -32545,9 +37876,8 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
         'phone': phones.isNotEmpty ? phones.first : '',
         'hours': hours,
         'jour': (savedSt?['jour'] ?? '').toString(),
-        'type': 'A', // الغياب فقط (تم حذف التأخرات)
+        'type': (savedSt?['type'] ?? 'A').toString(),
         'justifie': savedSt?['justifie'] == true,
-        'motif': (savedSt?['motif'] ?? '').toString(),
         'preSaved': savedSt != null,
       };
     }).toList();
@@ -32568,7 +37898,6 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
     } else {
       row['jour'] = '';
       row['justifie'] = false;
-      row['motif'] = '';
     }
     row['type'] = (m || s) ? 'A' : '';
   }
@@ -32580,7 +37909,9 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
       final numVal = int.tryParse(q);
       final exact = _currentRows.where((r) => r['rt'] == numVal).toList();
       if (exact.isNotEmpty) return exact;
-      return _currentRows.where((r) => r['rt'].toString().startsWith(q)).toList();
+      return _currentRows
+          .where((r) => r['rt'].toString().startsWith(q))
+          .toList();
     }
     final normQ = _normAr(q);
     final startsFull = <Map<String, dynamic>>[];
@@ -32601,28 +37932,35 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
   }
 
   void _applyQuickToggle(Map<String, dynamic> row) {
+    final activeSlots = _getActiveDaySlots();
+    if (activeSlots.isEmpty) return;
+
     final hours = row['hours'] as List<bool>;
     String periodTxt = '';
     if (_targetPeriod == 'MORNING') {
-      final allM = [0, 1, 2, 3].every((i) => hours[i]);
-      for (final i in [0, 1, 2, 3]) {
+      final mSlots = activeSlots.where((i) => i < 4).toList();
+      if (mSlots.isEmpty) return;
+      final allM = mSlots.every((i) => hours[i]);
+      for (final i in mSlots) {
         hours[i] = !allM;
       }
       periodTxt = 'الصباح';
     } else if (_targetPeriod == 'AFTERNOON') {
-      final allS = [4, 5, 6, 7].every((i) => hours[i]);
-      for (final i in [4, 5, 6, 7]) {
+      final sSlots = activeSlots.where((i) => i >= 4).toList();
+      if (sSlots.isEmpty) return;
+      final allS = sSlots.every((i) => hours[i]);
+      for (final i in sSlots) {
         hours[i] = !allS;
       }
       periodTxt = 'المساء';
     } else if (_targetPeriod == 'FULLDAY') {
-      final allD = hours.every((e) => e);
-      for (int i = 0; i < 8; i++) {
+      final allD = activeSlots.every((i) => hours[i]);
+      for (final i in activeSlots) {
         hours[i] = !allD;
       }
       periodTxt = 'اليوم كامل';
     } else {
-      final h = int.tryParse(_targetPeriod) ?? 0;
+      final h = int.tryParse(_targetPeriod) ?? activeSlots.first;
       hours[h] = !hours[h];
       periodTxt = _hourLabels[h];
     }
@@ -32638,7 +37976,6 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
       _quickMatches = [];
     });
 
-    // تثبيت التركيز داخل خانة الإدخال السريع بدون أي Scroll
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _quickFocusNode.requestFocus();
     });
@@ -32664,20 +38001,21 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
   Future<void> _saveCurrentSheet({bool silent = false}) async {
     if (_selectedClass.isEmpty) return;
     final absentOnly = _currentRows
-        .where((r) => (r['hours'] as List<bool>).any((e) => e) || r['jour'].toString().isNotEmpty)
+        .where((r) =>
+    (r['hours'] as List<bool>).any((e) => e) ||
+        r['jour'].toString().isNotEmpty)
         .map((r) {
-          r['preSaved'] = true;
-          return <String, dynamic>{
-            'rt': r['rt'],
-            'code': r['code'],
-            'name': r['name'],
-            'hours': List<bool>.from(r['hours'] as List<bool>),
-            'jour': r['jour'],
-            'type': 'A',
-            'justifie': r['justifie'] == true,
-            'motif': r['motif'] ?? '',
-          };
-        }).toList();
+      r['preSaved'] = true;
+      return <String, dynamic>{
+        'rt': r['rt'],
+        'code': r['code'],
+        'name': r['name'],
+        'hours': List<bool>.from(r['hours'] as List<bool>),
+        'jour': r['jour'],
+        'type': 'A',
+        'justifie': r['justifie'] == true,
+      };
+    }).toList();
 
     _savedRecords[_sessionKey()] = {
       'classe': _selectedClass,
@@ -32687,13 +38025,15 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
     };
 
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('${_storageKey}_$_schoolCode', jsonEncode(_savedRecords));
+    await prefs.setString(
+        '${_storageKey}_$_schoolCode', jsonEncode(_savedRecords));
 
     if (!silent && mounted) {
       setState(() {});
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('💾 تم حفظ غياب $_selectedClass بتاريخ ${_dateKey(_selectedDate)} (${absentOnly.length} متغيب)'),
+          content: Text(
+              '💾 تم حفظ غياب $_selectedClass بتاريخ ${_dateKey(_selectedDate)} (${absentOnly.length} متغيب)'),
           backgroundColor: const Color(0xFF15803D),
         ),
       );
@@ -32707,43 +38047,67 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
         r['jour'] = '';
         r['type'] = '';
         r['justifie'] = false;
-        r['motif'] = '';
         r['preSaved'] = false;
       }
     });
   }
 
-  // استخراج حصص القسم المبرمجة لكل يوم (الإثنين -> السبت) من globalTimetableRows
   Map<String, List<int>> _getClassTimetableSlotsByDay(String className) {
     final map = <String, Set<int>>{for (final d in _dayEngOrder) d: {}};
     final target = className.trim().toUpperCase();
     for (final raw in globalTimetableRows) {
       if (raw is! Map) continue;
-      final cls = (raw['class'] ?? raw['Students Sets'] ?? raw['القسم'] ?? '')
+      final cls =
+      (raw['class'] ?? raw['Students Sets'] ?? raw['القسم'] ?? raw['classe'] ?? '')
           .toString()
           .trim()
           .toUpperCase();
       if (cls != target) continue;
-      final dayRaw = (raw['day'] ?? raw['Day'] ?? raw['اليوم'] ?? '').toString().toLowerCase();
-      final hourRaw = (raw['hour'] ?? raw['Hour'] ?? raw['الحصة'] ?? '').toString().toUpperCase();
-      final isSoir = dayRaw.contains('_s') || dayRaw.contains('soir') || dayRaw.contains('مساء');
+      final dayRaw =
+      (raw['day'] ?? raw['Day'] ?? raw['اليوم'] ?? '').toString().toLowerCase();
+      final hourRaw = (raw['hour'] ?? raw['Hour'] ?? raw['الحصة'] ?? '')
+          .toString()
+          .toUpperCase()
+          .replaceAll(' ', '');
+      final isSoir = dayRaw.contains('_s') ||
+          dayRaw.contains('soir') ||
+          dayRaw.contains('مساء');
       String matchedDay = '';
-      for (final d in _dayEngOrder) {
-        if (dayRaw.contains(d)) {
-          matchedDay = d;
-          break;
-        }
+      if (dayRaw.contains('lundi') ||
+          dayRaw.contains('اثنين') ||
+          dayRaw.contains('إثنين')) {
+        matchedDay = 'lundi';
+      } else if (dayRaw.contains('mardi') || dayRaw.contains('ثلاثاء')) {
+        matchedDay = 'mardi';
+      } else if (dayRaw.contains('mercredi') ||
+          dayRaw.contains('اربعاء') ||
+          dayRaw.contains('أربعاء')) {
+        matchedDay = 'mercredi';
+      } else if (dayRaw.contains('jeudi') || dayRaw.contains('خميس')) {
+        matchedDay = 'jeudi';
+      } else if (dayRaw.contains('vendredi') || dayRaw.contains('جمعة')) {
+        matchedDay = 'vendredi';
+      } else if (dayRaw.contains('samedi') || dayRaw.contains('سبت')) {
+        matchedDay = 'samedi';
       }
       if (matchedDay.isEmpty) continue;
       int slot = -1;
-      if (hourRaw.contains('H1')) {
+      if (hourRaw == 'H1' || hourRaw.startsWith('08:') || hourRaw.startsWith('8:')) {
         slot = isSoir ? 4 : 0;
-      } else if (hourRaw.contains('H2')) {
+      } else if (hourRaw == 'H2' || hourRaw.startsWith('09:') || hourRaw.startsWith('9:')) {
         slot = isSoir ? 5 : 1;
-      } else if (hourRaw.contains('H3')) {
+      } else if (hourRaw == 'H3' || hourRaw.startsWith('10:')) {
         slot = isSoir ? 6 : 2;
-      } else if (hourRaw.contains('H4')) {
+      } else if (hourRaw == 'H4' || hourRaw.startsWith('11:')) {
         slot = isSoir ? 7 : 3;
+      } else if (hourRaw == 'H5' || hourRaw.startsWith('14:')) {
+        slot = 4;
+      } else if (hourRaw == 'H6' || hourRaw.startsWith('15:')) {
+        slot = 5;
+      } else if (hourRaw == 'H7' || hourRaw.startsWith('16:')) {
+        slot = 6;
+      } else if (hourRaw == 'H8' || hourRaw.startsWith('17:')) {
+        slot = 7;
       }
       if (slot >= 0 && slot <= 7) map[matchedDay]!.add(slot);
     }
@@ -32757,12 +38121,16 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
   Future<void> _openBulkSmsDialog() async {
     await _saveCurrentSheet(silent: true);
     final absentees = _currentRows
-        .where((r) => (r['hours'] as List<bool>).any((e) => e) || r['jour'].toString().isNotEmpty)
+        .where((r) =>
+    (r['hours'] as List<bool>).any((e) => e) ||
+        r['jour'].toString().isNotEmpty)
         .toList();
     if (!mounted) return;
     if (absentees.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('لا يوجد متغيبون في هاد التاريخ.'), backgroundColor: Colors.orange),
+        const SnackBar(
+            content: Text('لا يوجد متغيبون في هاد التاريخ.'),
+            backgroundColor: Colors.orange),
       );
       return;
     }
@@ -32773,15 +38141,19 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
       builder: (ctx) => Directionality(
         textDirection: TextDirection.rtl,
         child: AlertDialog(
-          backgroundColor: const Color(0xFF1F2937),
+          backgroundColor: AppThemeHelper.surface(ctx),
           title: Text('📲 إرسال جماعي SMS (${absentees.length} متغيب)',
-              style: const TextStyle(color: Color(0xFFFDE047), fontSize: 15, fontWeight: FontWeight.bold)),
+              style: TextStyle(
+                  color: AppThemeHelper.accentTitle(ctx),
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold)),
           content: SizedBox(
             width: 520,
             height: 360,
             child: ListView.separated(
               itemCount: absentees.length,
-              separatorBuilder: (_, __) => const Divider(color: Colors.white12, height: 8),
+              separatorBuilder: (_, __) =>
+                  Divider(color: AppThemeHelper.border(ctx), height: 8),
               itemBuilder: (_, i) {
                 final st = absentees[i];
                 final hrs = (st['hours'] as List<bool>)
@@ -32794,21 +38166,54 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
                 return ListTile(
                   dense: true,
                   title: Text('[${st['rt']}] ${st['name']} (${st['code']})',
-                      style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
-                  subtitle: Text(
-                    'الحصص: $hrs  |  الهاتف: ${phone.isEmpty ? "غير متوفر" : phone}',
-                    style: TextStyle(color: phone.isEmpty ? Colors.redAccent : const Color(0xFF38BDF8), fontSize: 11),
+                      style: TextStyle(
+                          color: AppThemeHelper.textPrimary(ctx),
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold)),
+                  subtitle: Wrap(
+                    spacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        'الحصص: $hrs  |  الهاتف: ',
+                        style: TextStyle(
+                          color: phone.isEmpty
+                              ? Colors.redAccent
+                              : AppThemeHelper.accentLink(ctx),
+                          fontSize: 11,
+                        ),
+                      ),
+                      SmartPhoneText(
+                        phone: phone.isEmpty ? 'غير متوفر' : phone,
+                        copyLabel: 'هاتف ولي الأمر',
+                        style: TextStyle(
+                          color: phone.isEmpty
+                              ? Colors.redAccent
+                              : AppThemeHelper.accentLink(ctx),
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ],
                   ),
                 );
               },
             ),
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إغلاق', style: TextStyle(color: Colors.grey))),
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child:
+                const Text('إغلاق', style: TextStyle(color: Colors.grey))),
             ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0284C7)),
+              style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF0284C7)),
               icon: const Icon(Icons.sms, size: 15, color: Colors.white),
-              label: const Text('أرشفة + فتح SMS جماعي', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12)),
+              label: const Text('أرشفة + فتح SMS جماعي',
+                  style: TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 12)),
               onPressed: () async {
                 Navigator.pop(ctx);
                 await _archiveAndSendBulkSms(absentees, dtStr);
@@ -32820,13 +38225,16 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
     );
   }
 
-  Future<void> _archiveAndSendBulkSms(List<Map<String, dynamic>> absentees, String dtStr) async {
+  Future<void> _archiveAndSendBulkSms(
+      List<Map<String, dynamic>> absentees, String dtStr) async {
     final prefs = await SharedPreferences.getInstance();
     final storageKey = '${_schoolCode}_$_adminPhone';
     Map<String, dynamic> logs = {};
     final rawLogs = prefs.getString('saved_student_logs_$storageKey');
     if (rawLogs != null && rawLogs.isNotEmpty) {
-      try { logs = Map<String, dynamic>.from(jsonDecode(rawLogs)); } catch (_) {}
+      try {
+        logs = Map<String, dynamic>.from(jsonDecode(rawLogs));
+      } catch (_) {}
     }
 
     final phones = <String>[];
@@ -32840,23 +38248,24 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
           .where((e) => e.value)
           .map((e) => _hourLabels[e.key])
           .join(' / ');
-      final msg = '$_schoolName: نخبركم بتسجيل غياب التلميذ(ة) $name ($_selectedClass) يوم $dtStr في الحصص: $hrs. المرجو التواصل مع الحراسة العامة.';
+      final msg =
+          '$_schoolName: نخبركم بتسجيل غياب التلميذ(ة) $name ($_selectedClass) يوم $dtStr في الحصص: $hrs. المرجو التواصل مع الحراسة العامة.';
 
       if (phone.isNotEmpty && !phones.contains(phone)) phones.add(phone);
 
       final log = logs[code] is Map
           ? Map<String, dynamic>.from(logs[code] as Map)
           : <String, dynamic>{
-              'calls_count': 0,
-              'notifications_count': 0,
-              'parent_visits': 0,
-              'violation_type': 'غياب',
-              'violation_count': 0,
-              'responded': 'لا',
-              'attended': 'لا',
-              'resolved': 'لا',
-              'history': [],
-            };
+        'calls_count': 0,
+        'notifications_count': 0,
+        'parent_visits': 0,
+        'violation_type': 'غياب',
+        'violation_count': 0,
+        'responded': 'لا',
+        'attended': 'لا',
+        'resolved': 'لا',
+        'history': [],
+      };
       final hist = List<dynamic>.from(log['history'] ?? []);
       hist.add({
         'date': dtStr,
@@ -32872,7 +38281,8 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
       log['author'] = _adminName;
       logs[code] = log;
 
-      unawaited(ScalableSchoolCloudService.saveSingleStudentArchive(_schoolCode, code, log));
+      unawaited(ScalableSchoolCloudService.saveSingleStudentArchive(
+          _schoolCode, code, log));
       unawaited(ShardedArchiveService.logArchiveEntry(
         portal: 'بوابة الغياب',
         type: 'absence',
@@ -32891,15 +38301,22 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
 
     if (phones.isNotEmpty) {
       final sep = (!kIsWeb && Platform.isIOS) ? ',' : ';';
-      final body = '$_schoolName: نخبركم بتسجيل غياب ابنكم/ابنتكم عن الحصص الدراسية يوم $dtStr. المرجو التواصل مع الحراسة العامة.';
-      final uri = Uri(scheme: 'sms', path: phones.join(sep), queryParameters: {'body': body});
-      try { await launchUrl(uri, mode: LaunchMode.externalApplication); } catch (_) {}
+      final body =
+          '$_schoolName: نخبركم بتسجيل غياب ابنكم/ابنتكم عن الحصص الدراسية يوم $dtStr. المرجو التواصل مع الحراسة العامة.';
+      final uri = Uri(
+          scheme: 'sms',
+          path: phones.join(sep),
+          queryParameters: {'body': body});
+      try {
+        await launchUrl(uri, mode: LaunchMode.externalApplication);
+      } catch (_) {}
     }
 
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('✅ تم تسجيل ${absentees.length} غياب في أرشيف بوابة أولياء الأمور (${phones.length} رقم SMS)'),
+          content: Text(
+              '✅ تم تسجيل ${absentees.length} غياب في أرشيف بوابة أولياء الأمور (${phones.length} رقم SMS)'),
           backgroundColor: const Color(0xFF15803D),
         ),
       );
@@ -32907,23 +38324,34 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
   }
 
   // دمج غير إتلافي (Non-Destructive Merge): يملأ فقط الخانات الفارغة ولا يمس أي غياب أو تبرير مسجل مسبقاً
-  Future<Map<String, int>> _mergeWeeklyNonDestructive(Map<String, List<Map<String, dynamic>>> plan) async {
+  Future<Map<String, int>> _mergeWeeklyNonDestructive(
+      Map<String, List<Map<String, dynamic>>> plan) async {
     int added = 0;
     int protectedCount = 0;
     int daysChanged = 0;
 
+    final classSched = _getClassTimetableSlotsByDay(_selectedClass);
+    final bool hasTimetable = classSched.values.any((l) => l.isNotEmpty);
+
     plan.forEach((dtStr, scannedList) {
       if (scannedList.isEmpty) return;
+      final dt = DateTime.tryParse(dtStr);
+      final dayEng = dt != null ? _weekdayToEngKey(dt) : '';
+      final List<int> validDaySlots = (hasTimetable && dayEng.isNotEmpty)
+          ? (classSched[dayEng] ?? const <int>[])
+          : const [0, 1, 2, 3, 4, 5, 6, 7];
+
       final key = '${_selectedClass}__$dtStr';
       final existingRec = _savedRecords[key] is Map
           ? Map<String, dynamic>.from(_savedRecords[key] as Map)
           : <String, dynamic>{
-              'classe': _selectedClass,
-              'date': dtStr,
-              'updatedAt': DateTime.now().toIso8601String(),
-              'students': [],
-            };
-      final List<Map<String, dynamic>> studArr = ((existingRec['students'] as List?) ?? [])
+        'classe': _selectedClass,
+        'date': dtStr,
+        'updatedAt': DateTime.now().toIso8601String(),
+        'students': [],
+      };
+      final List<Map<String, dynamic>> studArr =
+      ((existingRec['students'] as List?) ?? [])
           .map((e) => Map<String, dynamic>.from(e as Map))
           .toList();
       bool changed = false;
@@ -32932,7 +38360,7 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
         final rt = sc['rt'];
         final code = (sc['code'] ?? '').toString();
         final master = _currentRows.firstWhere(
-          (r) => (code.isNotEmpty && r['code'] == code) || r['rt'] == rt,
+              (r) => (code.isNotEmpty && r['code'] == code) || r['rt'] == rt,
           orElse: () => {},
         );
         if (master.isEmpty) continue;
@@ -32945,6 +38373,7 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
           }
         }
         final isNew = target == null;
+        final bool wasJustified = target?['justifie'] == true;
         target ??= {
           'rt': master['rt'],
           'code': master['code'],
@@ -32953,14 +38382,15 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
           'jour': '',
           'type': 'A',
           'justifie': false,
-          'motif': '',
         };
-        final hrs = List<bool>.from((target['hours'] as List).map((e) => e == true));
+        final hrs =
+        List<bool>.from((target['hours'] as List).map((e) => e == true));
         for (final h in (sc['hours'] as List? ?? [])) {
           final hi = int.tryParse(h.toString()) ?? -1;
           if (hi < 0 || hi > 7) continue;
+          if (!validDaySlots.contains(hi)) continue;
           if (hrs[hi]) {
-            protectedCount++; // مسجل مسبقاً -> ممنوع المس به
+            protectedCount++; // خانة مسجلة مسبقاً -> ممنوع المساس بها
           } else {
             hrs[hi] = true;
             added++;
@@ -32969,6 +38399,10 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
         }
         target['hours'] = hrs;
         _syncRowDerivedState(target);
+        // حماية التبرير المسجل مسبقاً بشكل صارم
+        if (wasJustified) {
+          target['justifie'] = true;
+        }
         if (isNew && hrs.any((e) => e)) studArr.add(target);
       }
 
@@ -32981,16 +38415,36 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
     });
 
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('${_storageKey}_$_schoolCode', jsonEncode(_savedRecords));
+    await prefs.setString(
+        '${_storageKey}_$_schoolCode', jsonEncode(_savedRecords));
     _loadCurrentSession();
     return {'days': daysChanged, 'added': added, 'protected': protectedCount};
   }
 
-  // نافذة سكان الورقة الأسبوعية الذكي (مرتبط تلقائياً بجدول حصص القسم من globalTimetableRows)
+  List<int> _getSavedHoursForStudentOnDate(String code, String dtStr) {
+    final key = '${_selectedClass}__$dtStr';
+    final rec = _savedRecords[key];
+    if (rec is! Map || rec['students'] is! List) return const [];
+    for (final s in (rec['students'] as List)) {
+      if (s is Map && (s['code'] ?? '').toString().trim() == code) {
+        final rawH = (s['hours'] as List?) ?? [];
+        final out = <int>[];
+        for (int i = 0; i < rawH.length && i < 8; i++) {
+          if (rawH[i] == true) out.add(i);
+        }
+        return out;
+      }
+    }
+    return const [];
+  }
+
+  // نافذة سكان الورقة الأسبوعية الذكي (مرتبط تلقائياً بجدول حصص القسم مع معاينة بصرية قابلة للتعديل)
   Future<void> _openWeeklyScannerDialog() async {
     await _saveCurrentSheet(silent: true);
-    final mon = _selectedDate.subtract(Duration(days: _selectedDate.weekday - DateTime.monday));
+    final mon = _selectedDate
+        .subtract(Duration(days: _selectedDate.weekday - DateTime.monday));
     final classSched = _getClassTimetableSlotsByDay(_selectedClass);
+    final bool hasTimetable = classSched.values.any((l) => l.isNotEmpty);
     final jsonCtrl = TextEditingController();
     Map<String, List<Map<String, dynamic>>> previewPlan = {};
     bool isScanning = false;
@@ -33001,26 +38455,46 @@ class _AbsenceMassarScreenState extends State<AbsenceMassarScreen> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (dCtx, setD) {
+          final bool light = AppThemeHelper.isLight(dCtx);
+
+          List<int> slotsForDateStr(String dtStr) {
+            final dt = DateTime.tryParse(dtStr);
+            final dayEng = dt != null ? _weekdayToEngKey(dt) : '';
+            if (hasTimetable && dayEng.isNotEmpty) {
+              return classSched[dayEng] ?? const [];
+            }
+            return const [0, 1, 2, 3, 4, 5, 6, 7];
+          }
+
           Future<void> scanImageWithGemini() async {
             final XFile? imgFile = await openFile(acceptedTypeGroups: const [
-              XTypeGroup(label: 'Images', extensions: ['jpg', 'jpeg', 'png', 'webp'])
+              XTypeGroup(
+                  label: 'Images', extensions: ['jpg', 'jpeg', 'png', 'webp'])
             ]);
             if (imgFile == null) return;
             setD(() {
               isScanning = true;
-              scanNote = '⏳ جاري قراءة الورقة الأسبوعية عبر الذكاء الاصطناعي السحابي ومطابقتها مع استعمال الزمن...';
+              scanNote =
+              '⏳ جاري قراءة الورقة الأسبوعية عبر الذكاء الاصطناعي ومطابقتها مع استعمال زمن $_selectedClass...';
             });
             try {
               final imgBytes = await imgFile.readAsBytes();
               final ext = imgFile.name.split('.').last.toLowerCase();
-              final mime = ext == 'png' ? 'image/png' : (ext == 'webp' ? 'image/webp' : 'image/jpeg');
+              final mime = ext == 'png'
+                  ? 'image/png'
+                  : (ext == 'webp' ? 'image/webp' : 'image/jpeg');
 
               final schedLines = StringBuffer();
               for (int i = 0; i < 6; i++) {
                 final dk = _dayEngOrder[i];
                 final dtStr = _dateKey(mon.add(Duration(days: i)));
-                final slots = (classSched[dk] ?? []).map((s) => '$s(${_hourLabels[s]})').join(', ');
-                schedLines.writeln('${_dayArLabels[i]} ($dtStr): ${slots.isEmpty ? "بدون حصص" : slots}');
+                final daySlots = hasTimetable
+                    ? (classSched[dk] ?? [])
+                    : const [0, 1, 2, 3, 4, 5, 6, 7];
+                final slotsTxt =
+                daySlots.map((s) => '$s(${_hourLabels[s]})').join(', ');
+                schedLines.writeln(
+                    '${_dayArLabels[i]} ($dtStr): ${slotsTxt.isEmpty ? "بدون حصص" : slotsTxt}');
               }
 
               final prompt = '''
@@ -33041,15 +38515,34 @@ $schedLines
               jsonCtrl.text = raw;
               final parsed = Map<String, dynamic>.from(jsonDecode(raw));
               final plan = <String, List<Map<String, dynamic>>>{};
-              parsed.forEach((k, v) {
+              parsed.forEach((dtKey, v) {
                 if (v is List) {
-                  plan[k] = v.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+                  final validSlots = slotsForDateStr(dtKey);
+                  final cleanedList = <Map<String, dynamic>>[];
+                  for (final item in v.whereType<Map>()) {
+                    final m = Map<String, dynamic>.from(item);
+                    final rt = int.tryParse('${m['rt'] ?? ''}');
+                    if (rt == null) continue;
+                    final rawHrs = (m['hours'] as List? ?? [])
+                        .map((h) => int.tryParse(h.toString()) ?? -1)
+                        .where((h) => validSlots.contains(h))
+                        .toSet()
+                        .toList()
+                      ..sort();
+                    if (rawHrs.isNotEmpty) {
+                      cleanedList.add({'rt': rt, 'hours': rawHrs});
+                    }
+                  }
+                  if (cleanedList.isNotEmpty) {
+                    plan[dtKey] = cleanedList;
+                  }
                 }
               });
               setD(() {
                 previewPlan = plan;
                 isScanning = false;
-                scanNote = '✅ تم استخراج ${plan.length} أيام. راجع المعاينة ثم اضغط اعتماد (لن يُمس أي غياب مسجل مسبقاً).';
+                scanNote =
+                '✅ تم استخراج ${plan.length} أيام ومطابقتها مع استعمال الزمن. راجع وعدّل النتائج أدناه قبل الاعتماد.';
               });
             } catch (e) {
               setD(() {
@@ -33059,27 +38552,175 @@ $schedLines
             }
           }
 
+          Future<void> addManualStudentToDay(String dtKey) async {
+            final validSlots = slotsForDateStr(dtKey);
+            if (validSlots.isEmpty || _currentRows.isEmpty) return;
+            Map<String, dynamic> pickedRow = _currentRows.first;
+            final pickedHrs = <int>{validSlots.first};
+
+            await showDialog(
+              context: dCtx,
+              builder: (aCtx) => StatefulBuilder(
+                builder: (aCtx2, setA) => Directionality(
+                  textDirection: TextDirection.rtl,
+                  child: AlertDialog(
+                    backgroundColor: AppThemeHelper.surface(aCtx2),
+                    title: Text(
+                      '➕ إضافة تلميذ ليوم $dtKey',
+                      style: TextStyle(
+                          color: AppThemeHelper.accentTitle(aCtx2),
+                          fontSize: 14,
+                          fontWeight: FontWeight.bold),
+                    ),
+                    content: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        DropdownButtonFormField<int>(
+                          initialValue: pickedRow['rt'] as int,
+                          isExpanded: true,
+                          dropdownColor: AppThemeHelper.surface(aCtx2),
+                          style: TextStyle(
+                              color: AppThemeHelper.textPrimary(aCtx2),
+                              fontSize: 12),
+                          decoration: InputDecoration(
+                            labelText: 'التلميذ(ة)',
+                            filled: true,
+                            fillColor: AppThemeHelper.surfaceAlt(aCtx2),
+                            isDense: true,
+                            border: const OutlineInputBorder(),
+                          ),
+                          items: _currentRows
+                              .map((r) => DropdownMenuItem<int>(
+                            value: r['rt'] as int,
+                            child: Text('[${r['rt']}] ${r['name']}'),
+                          ))
+                              .toList(),
+                          onChanged: (val) {
+                            if (val == null) return;
+                            setA(() {
+                              pickedRow = _currentRows
+                                  .firstWhere((r) => r['rt'] == val);
+                            });
+                          },
+                        ),
+                        const SizedBox(height: 10),
+                        Text(
+                          'اختر الحصص المبرمجة:',
+                          style: TextStyle(
+                              color: AppThemeHelper.textSecondary(aCtx2),
+                              fontSize: 11.5),
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: validSlots.map((h) {
+                            final sel = pickedHrs.contains(h);
+                            return FilterChip(
+                              label: Text(_hourLabels[h],
+                                  style: TextStyle(
+                                      color: sel
+                                          ? Colors.white
+                                          : AppThemeHelper.textPrimary(aCtx2),
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.bold)),
+                              selected: sel,
+                              selectedColor: const Color(0xFFDC2626),
+                              backgroundColor: AppThemeHelper.cardMuted(aCtx2),
+                              onSelected: (v) => setA(() {
+                                if (v) {
+                                  pickedHrs.add(h);
+                                } else {
+                                  pickedHrs.remove(h);
+                                }
+                              }),
+                            );
+                          }).toList(),
+                        ),
+                      ],
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(aCtx),
+                        child: const Text('إلغاء',
+                            style: TextStyle(color: Colors.grey)),
+                      ),
+                      ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF15803D)),
+                        onPressed: pickedHrs.isEmpty
+                            ? null
+                            : () {
+                          setD(() {
+                            final list = previewPlan.putIfAbsent(
+                                dtKey, () => []);
+                            final existingIdx = list.indexWhere(
+                                    (e) => e['rt'] == pickedRow['rt']);
+                            final sortedHrs = pickedHrs.toList()..sort();
+                            if (existingIdx != -1) {
+                              final merged = {
+                                ...((list[existingIdx]['hours']
+                                as List?) ??
+                                    []).map((e) => int.parse('$e')),
+                                ...sortedHrs,
+                              }.toList()
+                                ..sort();
+                              list[existingIdx]['hours'] = merged;
+                            } else {
+                              list.add({
+                                'rt': pickedRow['rt'],
+                                'hours': sortedHrs,
+                              });
+                            }
+                          });
+                          Navigator.pop(aCtx);
+                        },
+                        child: const Text('إضافة',
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold)),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          }
+
           return Directionality(
             textDirection: TextDirection.rtl,
             child: AlertDialog(
-              backgroundColor: const Color(0xFF1F2937),
-              title: Text('📷 سكان الورقة الأسبوعية — $_selectedClass',
-                  style: const TextStyle(color: Color(0xFFFDE047), fontSize: 15, fontWeight: FontWeight.bold)),
+              backgroundColor: AppThemeHelper.surface(dCtx),
+              title: Text(
+                '📷 سكان الورقة الأسبوعية — $_selectedClass',
+                style: TextStyle(
+                    color: AppThemeHelper.accentTitle(dCtx),
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold),
+              ),
               content: SizedBox(
-                width: 580,
-                height: 460,
+                width: 650,
+                height: 500,
                 child: ListView(
                   children: [
                     Container(
                       padding: const EdgeInsets.all(8),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF111827),
+                        color: light
+                            ? const Color(0xFFD1FAE5)
+                            : const Color(0xFF111827),
                         borderRadius: BorderRadius.circular(8),
                         border: Border.all(color: const Color(0xFF10B981)),
                       ),
-                      child: const Text(
-                        '🔒 حماية صارمة: يملأ الماسح الخانات الفارغة فقط عبر أيام الأسبوع الستة، ولا يلمس أي غياب أو تبرير مسجل مسبقاً.',
-                        style: TextStyle(color: Color(0xFF34D399), fontSize: 11.5),
+                      child: Text(
+                        '🔒 حماية صارمة: يملأ الماسح الخانات الفارغة فقط (حسب حصص استعمال زمن $_selectedClass)، ولا يمس نهائياً أي غياب أو تبرير مسجل مسبقاً.',
+                        style: TextStyle(
+                            color: light
+                                ? const Color(0xFF065F46)
+                                : const Color(0xFF34D399),
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.bold),
                       ),
                     ),
                     const SizedBox(height: 8),
@@ -33087,12 +38728,17 @@ $schedLines
                       spacing: 6,
                       runSpacing: 6,
                       children: List.generate(6, (i) {
-                        final slots = classSched[_dayEngOrder[i]] ?? [];
+                        final slots = hasTimetable
+                            ? (classSched[_dayEngOrder[i]] ?? [])
+                            : const [0, 1, 2, 3, 4, 5, 6, 7];
                         return Chip(
-                          backgroundColor: const Color(0xFF111827),
+                          backgroundColor: AppThemeHelper.cardMuted(dCtx),
                           label: Text(
                             '${_dayArLabels[i]}: ${slots.isEmpty ? "راحة" : slots.map((s) => _hourLabels[s]).join(",")}',
-                            style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 10.5),
+                            style: TextStyle(
+                                color: AppThemeHelper.accentLink(dCtx),
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.bold),
                           ),
                         );
                       }),
@@ -33100,79 +38746,269 @@ $schedLines
                     const SizedBox(height: 10),
                     ElevatedButton.icon(
                       onPressed: isScanning ? null : scanImageWithGemini,
-                      icon: const Icon(Icons.document_scanner, size: 17, color: Colors.white),
-                      label: Text(isScanning ? 'جاري التحليل...' : 'اختيار صورة الورقة الأسبوعية (مسح تلقائي)',
-                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-                      style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF7C3AED)),
+                      icon: const Icon(Icons.document_scanner,
+                          size: 17, color: Colors.white),
+                      label: Text(
+                          isScanning
+                              ? 'جاري التحليل...'
+                              : 'اختيار صورة الورقة الأسبوعية (مسح تلقائي)',
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.bold)),
+                      style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF7C3AED)),
                     ),
                     if (scanNote.isNotEmpty) ...[
                       const SizedBox(height: 6),
-                      Text(scanNote, style: const TextStyle(color: Color(0xFFFDE047), fontSize: 11.5)),
+                      Text(scanNote,
+                          style: TextStyle(
+                              color: AppThemeHelper.accentTitle(dCtx),
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.bold)),
                     ],
                     if (previewPlan.isNotEmpty) ...[
-                      const SizedBox(height: 8),
-                      const Text('معاينة النتائج المكتشفة:', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12)),
-                      ...previewPlan.entries.map((entry) => Card(
-                            color: const Color(0xFF111827),
-                            margin: const EdgeInsets.only(top: 5),
-                            child: Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text('📅 ${entry.key} (${entry.value.length} تلميذ)',
-                                      style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 11.5, fontWeight: FontWeight.bold)),
-                                  Wrap(
-                                    spacing: 6,
-                                    runSpacing: 4,
-                                    children: entry.value.map((st) {
-                                      final hrs = (st['hours'] as List? ?? [])
-                                          .map((h) {
-                                            final hi = int.tryParse(h.toString()) ?? -1;
-                                            return (hi >= 0 && hi < 8) ? _hourLabels[hi] : '';
-                                          })
-                                          .where((s) => s.isNotEmpty)
-                                          .join(',');
-                                      return InputChip(
-                                        label: Text('ر.ت ${st['rt']} ($hrs)', style: const TextStyle(fontSize: 10.5, color: Colors.white)),
-                                        backgroundColor: const Color(0xFF374151),
-                                        onDeleted: () => setD(() => entry.value.remove(st)),
-                                      );
-                                    }).toList(),
-                                  ),
-                                ],
-                              ),
+                      const SizedBox(height: 10),
+                      Text(
+                        '👁️ المعاينة البصرية التفاعلية (انقر على الحصص لتعديلها قبل الحفظ):',
+                        style: TextStyle(
+                            color: AppThemeHelper.textPrimary(dCtx),
+                            fontWeight: FontWeight.bold,
+                            fontSize: 12),
+                      ),
+                      ...previewPlan.entries.map((entry) {
+                        final dtKey = entry.key;
+                        final validSlots = slotsForDateStr(dtKey);
+                        final dtParsed = DateTime.tryParse(dtKey);
+                        final dayAr = (dtParsed != null &&
+                            dtParsed.weekday >= 1 &&
+                            dtParsed.weekday <= 6)
+                            ? _dayArLabels[dtParsed.weekday - 1]
+                            : '';
+
+                        return Card(
+                          color: AppThemeHelper.surfaceAlt(dCtx),
+                          margin: const EdgeInsets.only(top: 8),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            side: BorderSide(color: AppThemeHelper.border(dCtx)),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.all(10),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  mainAxisAlignment:
+                                  MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Text(
+                                      '📅 $dayAr $dtKey (${entry.value.length} تلميذ)',
+                                      style: TextStyle(
+                                          color: AppThemeHelper.accentLink(dCtx),
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.bold),
+                                    ),
+                                    TextButton.icon(
+                                      onPressed: () =>
+                                          addManualStudentToDay(dtKey),
+                                      icon: const Icon(Icons.person_add,
+                                          size: 15, color: Color(0xFF10B981)),
+                                      label: const Text('إضافة تلميذ',
+                                          style: TextStyle(
+                                              color: Color(0xFF10B981),
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.bold)),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                ...entry.value.asMap().entries.map((stEntry) {
+                                  final stIdx = stEntry.key;
+                                  final stMap = stEntry.value;
+                                  final rt = int.tryParse('${stMap['rt']}') ?? -1;
+                                  final master = _currentRows.firstWhere(
+                                        (r) => r['rt'] == rt,
+                                    orElse: () => <String, dynamic>{},
+                                  );
+                                  final stName = (master['name'] ?? 'غير معروف')
+                                      .toString();
+                                  final stCode =
+                                  (master['code'] ?? '').toString();
+                                  final savedHrs = stCode.isNotEmpty
+                                      ? _getSavedHoursForStudentOnDate(
+                                      stCode, dtKey)
+                                      : const <int>[];
+                                  final scannedHrs =
+                                  ((stMap['hours'] as List?) ?? [])
+                                      .map((e) => int.tryParse('$e') ?? -1)
+                                      .toSet();
+
+                                  return Container(
+                                    margin: const EdgeInsets.only(bottom: 6),
+                                    padding: const EdgeInsets.all(6),
+                                    decoration: BoxDecoration(
+                                      color: AppThemeHelper.surface(dCtx),
+                                      borderRadius: BorderRadius.circular(8),
+                                      border: Border.all(
+                                          color: AppThemeHelper.border(dCtx)),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                      CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              child: Text(
+                                                '[$rt] $stName',
+                                                style: TextStyle(
+                                                    color: AppThemeHelper
+                                                        .textPrimary(dCtx),
+                                                    fontSize: 11.5,
+                                                    fontWeight: FontWeight.bold),
+                                              ),
+                                            ),
+                                            if (savedHrs.isNotEmpty)
+                                              const Padding(
+                                                padding:
+                                                EdgeInsets.only(left: 6),
+                                                child: Text(
+                                                  '🔒 محفوظ مسبقاً',
+                                                  style: TextStyle(
+                                                      color: Color(0xFF10B981),
+                                                      fontSize: 10,
+                                                      fontWeight:
+                                                      FontWeight.bold),
+                                                ),
+                                              ),
+                                            IconButton(
+                                              visualDensity:
+                                              VisualDensity.compact,
+                                              padding: EdgeInsets.zero,
+                                              constraints: const BoxConstraints(
+                                                  minWidth: 26, minHeight: 26),
+                                              icon: const Icon(
+                                                  Icons.delete_outline,
+                                                  color: Color(0xFFEF4444),
+                                                  size: 18),
+                                              onPressed: () => setD(() {
+                                                entry.value.removeAt(stIdx);
+                                              }),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Wrap(
+                                          spacing: 5,
+                                          runSpacing: 4,
+                                          children: validSlots.map((h) {
+                                            final isLocked =
+                                            savedHrs.contains(h);
+                                            final isChecked = isLocked ||
+                                                scannedHrs.contains(h);
+                                            return FilterChip(
+                                              visualDensity:
+                                              VisualDensity.compact,
+                                              label: Text(
+                                                isLocked
+                                                    ? '${_hourLabels[h]} 🔒'
+                                                    : _hourLabels[h],
+                                                style: TextStyle(
+                                                  color: isChecked
+                                                      ? Colors.white
+                                                      : AppThemeHelper
+                                                      .textPrimary(dCtx),
+                                                  fontSize: 10.5,
+                                                  fontWeight: FontWeight.bold,
+                                                ),
+                                              ),
+                                              selected: isChecked,
+                                              selectedColor: isLocked
+                                                  ? const Color(0xFF059669)
+                                                  : const Color(0xFFDC2626),
+                                              backgroundColor:
+                                              AppThemeHelper.cardMuted(
+                                                  dCtx),
+                                              onSelected: isLocked
+                                                  ? null
+                                                  : (val) => setD(() {
+                                                if (val) {
+                                                  scannedHrs.add(h);
+                                                } else {
+                                                  scannedHrs.remove(h);
+                                                }
+                                                final updated =
+                                                scannedHrs.toList()
+                                                  ..sort();
+                                                stMap['hours'] = updated;
+                                              }),
+                                            );
+                                          }).toList(),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                }),
+                              ],
                             ),
-                          )),
+                          ),
+                        );
+                      }),
                     ],
                     const SizedBox(height: 8),
                     TextField(
                       controller: jsonCtrl,
                       maxLines: 3,
-                      style: const TextStyle(color: Colors.white, fontSize: 11),
+                      style: TextStyle(
+                          color: AppThemeHelper.textPrimary(dCtx),
+                          fontSize: 11),
                       decoration: InputDecoration(
                         labelText: 'أو الصق كود JSON هنا مباشرة',
                         filled: true,
-                        fillColor: const Color(0xFF111827),
-                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                        fillColor: AppThemeHelper.surfaceAlt(dCtx),
+                        border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(8)),
                       ),
                     ),
                   ],
                 ),
               ),
               actions: [
-                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء', style: TextStyle(color: Colors.grey))),
+                TextButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text('إلغاء',
+                        style: TextStyle(color: Colors.grey))),
                 ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF15803D)),
-                  icon: const Icon(Icons.check_circle, size: 16, color: Colors.white),
-                  label: const Text('اعتماد وحفظ الأسبوع', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                  style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF15803D)),
+                  icon: const Icon(Icons.check_circle,
+                      size: 16, color: Colors.white),
+                  label: const Text('اعتماد وحفظ الأسبوع',
+                      style: TextStyle(
+                          color: Colors.white, fontWeight: FontWeight.bold)),
                   onPressed: () async {
                     if (previewPlan.isEmpty && jsonCtrl.text.trim().isNotEmpty) {
                       try {
-                        final parsed = Map<String, dynamic>.from(jsonDecode(jsonCtrl.text.trim()));
+                        final parsed = Map<String, dynamic>.from(
+                            jsonDecode(jsonCtrl.text.trim()));
                         parsed.forEach((k, v) {
                           if (v is List) {
-                            previewPlan[k] = v.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+                            final validSlots = slotsForDateStr(k);
+                            previewPlan[k] = v
+                                .whereType<Map>()
+                                .map((e) {
+                              final m = Map<String, dynamic>.from(e);
+                              final hrs = ((m['hours'] as List?) ?? [])
+                                  .map((h) => int.tryParse('$h') ?? -1)
+                                  .where((h) => validSlots.contains(h))
+                                  .toSet()
+                                  .toList()
+                                ..sort();
+                              m['hours'] = hrs;
+                              return m;
+                            })
+                                .where((m) => (m['hours'] as List).isNotEmpty)
+                                .toList();
                           }
                         });
                       } catch (_) {
@@ -33187,7 +39023,8 @@ $schedLines
                       setState(() {});
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(
-                          content: Text('✅ تم دمج ${res['days']} أيام (${res['added']} خانة جديدة • ${res['protected']} محمية لم تُمس)'),
+                          content: Text(
+                              '✅ تم دمج ${res['days']} أيام (${res['added']} خانة جديدة • ${res['protected']} محمية لم تُمس)'),
                           backgroundColor: const Color(0xFF15803D),
                         ),
                       );
@@ -33202,87 +39039,187 @@ $schedLines
     );
   }
 
+  Future<Map<String, String?>> _resolveMassarSyncPaths() async {
+    final String appDir = File(Platform.resolvedExecutable).parent.path;
+    final String curDir = Directory.current.path;
+    final List<String> dirs = [
+      '$appDir\\data\\flutter_assets\\assets\\python',
+      '$appDir\\assets\\python',
+      '$appDir\\data\\flutter_assets\\assets\\bin',
+      '$appDir\\assets\\bin',
+      appDir,
+      '$curDir\\assets\\python',
+      '$curDir\\assets\\bin',
+      curDir,
+    ];
+
+    String? scriptDir;
+    String? pyScript;
+    String? exeScript;
+
+    for (final d in dirs) {
+      final candidatePy = '$d\\massar_cdp_sync.py';
+      final candidateExe = '$d\\massar_cdp_sync.exe';
+      final candidateGen = '$d\\generate_pdf_word.py';
+      if (await File(candidateExe).exists()) {
+        exeScript = candidateExe;
+        scriptDir ??= d;
+      }
+      if (await File(candidatePy).exists()) {
+        pyScript = candidatePy;
+        scriptDir ??= d;
+      }
+      if (scriptDir == null && await File(candidateGen).exists()) {
+        scriptDir = d;
+      }
+    }
+
+    return {
+      'scriptDir': scriptDir ?? curDir,
+      'pyScript': pyScript,
+      'exeScript': exeScript,
+    };
+  }
+
   // زر تعبئة مسار عبر Edge (CDP) باستخدام massar_cdp_sync.py المستقل
   Future<void> _runEdgeMassarSync() async {
     if (kIsWeb || !Platform.isWindows) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('⚠️ التعبئة التلقائية في Edge متوفرة على Windows فقط.'), backgroundColor: Colors.orange),
+        const SnackBar(
+            content:
+            Text('⚠️ التعبئة التلقائية في Edge متوفرة على Windows فقط.'),
+            backgroundColor: Colors.orange),
       );
       return;
     }
     await _saveCurrentSheet(silent: true);
     final absentOnly = _currentRows
-        .where((r) => (r['hours'] as List<bool>).any((e) => e) || r['jour'].toString().isNotEmpty)
+        .where((r) =>
+    (r['hours'] as List<bool>).any((e) => e) ||
+        r['jour'].toString().isNotEmpty)
         .map((r) => {
-              'rt': r['rt'],
-              'code': r['code'],
-              'name': r['name'],
-              'hours': List<bool>.from(r['hours'] as List<bool>),
-              'jour': r['jour'],
-              'type': 'A',
-              'justifie': r['justifie'] == true,
-              'motif': r['motif'] ?? '',
-            })
+      'rt': r['rt'],
+      'code': r['code'],
+      'name': r['name'],
+      'hours': List<bool>.from(r['hours'] as List<bool>),
+      'jour': r['jour'],
+      'type': (r['type'] ?? 'A').toString().isEmpty ? 'A' : r['type'],
+      'justifie': r['justifie'] == true,
+    })
         .toList();
 
     if (absentOnly.isEmpty) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('لا يوجد متغيبون في هاد القسم/التاريخ لتعبئتهم.'), backgroundColor: Colors.orange),
+        const SnackBar(
+            content: Text('لا يوجد متغيبون في هاد القسم/التاريخ لتعبئتهم.'),
+            backgroundColor: Colors.orange),
       );
       return;
     }
 
     setState(() => _isSyncingEdge = true);
     try {
-      final pyRef = await WeeklyAbsenceBridgeService._findExistingPyPath();
-      final scriptDir = pyRef != null ? File(pyRef).parent.path : Directory.current.path;
-      final syncExe = '$scriptDir${Platform.pathSeparator}massar_cdp_sync.exe';
-      final syncScript = '$scriptDir${Platform.pathSeparator}massar_cdp_sync.py';
-      final queueFile = File('$scriptDir${Platform.pathSeparator}massar_absence_queue.json');
+      final resolved = await _resolveMassarSyncPaths();
+      final String scriptDir = resolved['scriptDir']!;
+      final String? syncExe = resolved['exeScript'];
+      final String? syncScript = resolved['pyScript'];
 
-      await queueFile.writeAsString(
-        jsonEncode({
-          'classe': _selectedClass,
-          'date': _dateKey(_selectedDate),
-          'students': absentOnly,
-        }),
-        encoding: utf8,
-      );
+      final Map<String, dynamic> queuePayload = {
+        'classe': _selectedClass,
+        'date': _dateKey(_selectedDate),
+        'students': absentOnly,
+        'week_sessions': _savedRecords,
+      };
+
+      File queueFile = File('$scriptDir\\massar_absence_queue.json');
+      try {
+        await queueFile.writeAsString(jsonEncode(queuePayload), encoding: utf8);
+      } catch (_) {
+        queueFile =
+            File('${Directory.systemTemp.path}\\massar_absence_queue.json');
+        await queueFile.writeAsString(jsonEncode(queuePayload), encoding: utf8);
+      }
 
       final ProcessResult res;
-      if (await File(syncExe).exists()) {
-        res = await Process.run(
-          syncExe,
-          [queueFile.path],
-          workingDirectory: scriptDir,
-        ).timeout(const Duration(seconds: 60));
-      } else if (await File(syncScript).exists()) {
-        final pythonCmd = (await WeeklyAbsenceBridgeService._findPythonExecutable()) ?? 'python';
+      if (syncScript != null) {
+        final pythonCmd =
+            (await WeeklyAbsenceBridgeService._findPythonExecutable()) ??
+                'python';
         res = await Process.run(
           pythonCmd,
           [syncScript, queueFile.path],
-          workingDirectory: scriptDir,
+          workingDirectory: File(syncScript).parent.path,
+          environment: {'PYTHONIOENCODING': 'utf-8'},
+        ).timeout(const Duration(seconds: 60));
+      } else if (syncExe != null) {
+        res = await Process.run(
+          syncExe,
+          [queueFile.path],
+          workingDirectory: File(syncExe).parent.path,
         ).timeout(const Duration(seconds: 60));
       } else {
-        throw Exception('لم يتم العثور على massar_cdp_sync.exe أو massar_cdp_sync.py في: $scriptDir');
+        throw Exception(
+            'لم يتم العثور على massar_cdp_sync.py أو massar_cdp_sync.exe داخل مجلد السكربتات ($scriptDir).');
       }
 
       if (mounted) {
         final ok = res.exitCode == 0;
-        final msg = ok ? res.stdout.toString().trim() : (res.stderr.toString().trim().isNotEmpty ? res.stderr.toString().trim() : res.stdout.toString().trim());
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(ok ? '✅ $msg' : '❌ $msg'),
-            backgroundColor: ok ? const Color(0xFF15803D) : const Color(0xFFDC2626),
-            duration: const Duration(seconds: 5),
-          ),
-        );
+        final outTxt = res.stdout.toString().trim();
+        final errTxt = res.stderr.toString().trim();
+        final msg = ok
+            ? (outTxt.isNotEmpty ? outTxt : 'تمت التعبئة بنجاح')
+            : (errTxt.isNotEmpty ? errTxt : outTxt);
+
+        if (!ok) {
+          showDialog(
+            context: context,
+            builder: (eCtx) => Directionality(
+              textDirection: TextDirection.rtl,
+              child: AlertDialog(
+                backgroundColor: AppThemeHelper.surface(eCtx),
+                title: const Text(
+                  '⚠️ تنبيه مزامنة مسار (Edge)',
+                  style: TextStyle(
+                      color: Color(0xFFEF4444),
+                      fontSize: 15,
+                      fontWeight: FontWeight.bold),
+                ),
+                content: SingleChildScrollView(
+                  child: SelectableText(
+                    msg,
+                    style: TextStyle(
+                        color: AppThemeHelper.textPrimary(eCtx),
+                        fontSize: 12,
+                        height: 1.5),
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(eCtx),
+                    child: const Text('إغلاق'),
+                  ),
+                ],
+              ),
+            ),
+          );
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('✅ $msg'),
+              backgroundColor: const Color(0xFF15803D),
+              duration: const Duration(seconds: 5),
+            ),
+          );
+        }
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('❌ تعذر تشغيل المزامنة مع Edge: $e'), backgroundColor: const Color(0xFFDC2626)),
+          SnackBar(
+              content: Text('❌ تعذر تشغيل المزامنة مع Edge: $e'),
+              backgroundColor: const Color(0xFFDC2626),
+              duration: const Duration(seconds: 6)),
         );
       }
     } finally {
@@ -33328,13 +39265,18 @@ $schedLines
     return Directionality(
       textDirection: TextDirection.rtl,
       child: Scaffold(
-        backgroundColor: const Color(0xFF111827),
+        backgroundColor: AppThemeHelper.surfaceAlt(context),
         appBar: AppBar(
           backgroundColor: const Color(0xFF1E40AF),
           title: const Text('بوابة الغياب — مسك ومزامنة مسار',
               style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.bold, color: Colors.white)),
           centerTitle: true,
           actions: [
+            IconButton(
+              tooltip: 'مجلد الوثائق',
+              icon: const Icon(Icons.folder_open, color: Colors.white),
+              onPressed: () => openAppDocumentsFolder(context),
+            ),
             IconButton(
               tooltip: 'سكان الورقة الأسبوعية',
               icon: const Icon(Icons.document_scanner, color: Color(0xFFFDE047)),
@@ -33353,13 +39295,9 @@ $schedLines
         body: _isLoading
             ? const Center(child: CircularProgressIndicator(color: Color(0xFF38BDF8)))
             : Container(
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    colors: [Color(0xFF1E1B4B), Color(0xFF111827)],
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                  ),
-                ),
+          decoration: BoxDecoration(
+            gradient: AppThemeHelper.pageGradient(context),
+          ),
                 child: Column(
                   children: [
                     // 1. شريط الفلاتر (المستوى / القسم / التاريخ / تتبع الحصص)
