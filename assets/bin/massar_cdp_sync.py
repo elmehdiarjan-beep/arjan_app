@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 massar_cdp_sync.py - التعبئة الآمنة للغياب في نافذة Microsoft Edge المفتوحة على مسار
 ================================================================================
@@ -22,6 +21,7 @@ massar_cdp_sync.py - التعبئة الآمنة للغياب في نافذة Mi
 import json
 import os
 import sys
+
 from playwright.sync_api import sync_playwright
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -92,7 +92,9 @@ def select_target_session(payload):
         label = f"{payload.get('classe', '')} ({payload.get('date', '')})"
         return payload["students"], label
 
-    sessions = payload.get("week_sessions", payload) if isinstance(payload, dict) else {}
+    sessions = (
+        payload.get("week_sessions", payload) if isinstance(payload, dict) else {}
+    )
     if isinstance(sessions, dict):
         for session in sessions.values():
             if isinstance(session, dict) and session.get("students"):
@@ -120,7 +122,9 @@ def sync_to_open_edge():
             browser = p.chromium.connect_over_cdp("http://localhost:9222")
         except Exception as e:
             print("❌ تعذر الاتصال بمتصفح Microsoft Edge على المنفذ 9222.")
-            print("   تأكد من إغلاق نوافذ Edge القديمة وتشغيل المتصفح عبر اختصار وضع التصحيح (--remote-debugging-port=9222).")
+            print(
+                "   تأكد من إغلاق نوافذ Edge القديمة وتشغيل المتصفح عبر اختصار وضع التصحيح (--remote-debugging-port=9222)."
+            )
             print(f"   التفاصيل: {e}")
             sys.exit(1)
 
@@ -154,7 +158,9 @@ def sync_to_open_edge():
                 page.wait_for_selector("table tbody tr", timeout=6000)
                 scope = page
             except Exception:
-                print("❌ لم يتم العثور على جدول الغياب في مسار. افتح صفحة تسجيل الغياب اليومي ثم أعد المحاولة.")
+                print(
+                    "❌ لم يتم العثور على جدول الغياب في مسار. افتح صفحة تسجيل الغياب اليومي ثم أعد المحاولة."
+                )
                 sys.exit(1)
 
         print(f"🔄 جاري تعبئة غياب {label} ({len(target_students)} تلميذ)...")
@@ -173,7 +179,9 @@ def sync_to_open_edge():
                 if cand.count() > 0:
                     row = cand
                 else:
-                    cand_upper = scope.locator(f"table tbody tr:has-text('{code.upper()}')").first
+                    cand_upper = scope.locator(
+                        f"table tbody tr:has-text('{code.upper()}')"
+                    ).first
                     if cand_upper.count() > 0:
                         row = cand_upper
 
@@ -240,12 +248,16 @@ def sync_to_open_edge():
             )
             filled_count += 1
 
-        print(f"✅ تمت تعبئة {filled_count} من أصل {len(target_students)} تلميذ وتلوينهم بالأخضر.")
+        print(
+            f"✅ تمت تعبئة {filled_count} من أصل {len(target_students)} تلميذ وتلوينهم بالأخضر."
+        )
         if not_found:
             print("⚠️ لم يُعثر على التلاميذ التاليين في الصفحة الحالية:")
             for nf in not_found:
                 print(f"   - {nf}")
-        print("👀 راجع الصفوف الخضراء في Microsoft Edge ثم اضغط على زر «حفظ» داخل مسار يدوياً.")
+        print(
+            "👀 راجع الصفوف الخضراء في Microsoft Edge ثم اضغط على زر «حفظ» داخل مسار يدوياً."
+        )
 
 
 if __name__ == "__main__":

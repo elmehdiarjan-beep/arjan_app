@@ -1,5 +1,5 @@
-flutter.bat clean
-flutter.bat pub get
+flutter clean
+flutter pub get
 flutter.bat run -d windows --release
 
 flutter.bat build windows

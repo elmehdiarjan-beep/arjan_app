@@ -9,7 +9,7 @@
 	<key>CFBundleDisplayName</key>
 	<string>أرجان للتدبير الإداري</string>
 	<key>CFBundleExecutable</key>
-	<string>أرجان للتدبير الإداري</string>
+    	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
 	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -67,10 +67,16 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 <key>LSApplicationQueriesSchemes</key>
-<array>
-  <string>whatsapp</string>
-  <string>sms</string>
-  <string>tel</string>
-</array>
+	<array>
+		<string>whatsapp</string>
+		<string>sms</string>
+		<string>tel</string>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>يحتاج التطبيق إلى الكاميرا لقراءة نقط التلاميذ وأوراق الغياب.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>يحتاج التطبيق إلى معرض الصور لاختيار شعارات المؤسسة والصور المراد مسحها.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>يحتاج التطبيق إلى الميكروفون للإدخال الصوتي وتسجيل التقارير.</string>
 </dict>
 </plist>
