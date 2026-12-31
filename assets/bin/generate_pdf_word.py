@@ -1,21 +1,22 @@
-import os
-import sys
-import json
-import re
-import math
 import base64
+import json
+import math
+import os
+import re
+import sys
 import tempfile
-import pandas as pd
 from datetime import datetime, timedelta
+
+import pandas as pd
 import pythoncom
 import win32com.client
 from docx import Document
-from docx.shared import Pt, Cm, RGBColor
-from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
-from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.section import WD_ORIENT, WD_SECTION
-from docx.oxml import parse_xml, OxmlElement
-from docx.oxml.ns import qn, nsdecls
+from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
+from docx.oxml import OxmlElement, parse_xml
+from docx.oxml.ns import nsdecls, qn
+from docx.shared import Cm, Pt, RGBColor
 
 _SCRIPT_DIR = (
     os.path.dirname(os.path.abspath(__file__))
@@ -869,10 +870,14 @@ def generate_custom_weekly_pdf(
         max_name_len = max([len(n) for n in valid_names]) if valid_names else 10
         name_width_cm = max(3.0, max_name_len * 0.135)
         total_students_count = len(valid_names)
-        total_rows_to_fit = total_students_count + 4
-        aavailable_height_cm = 14.0
-        row_h_cm = min(0.44, max(0.24, available_height_cm / total_rows_to_fit))
+        has_suspended_in_class = any(
+            str(n).strip().lower() in suspended_set for n in valid_names
+        )
+        total_rows_to_fit = max(1, len(students))
+        available_height_cm = 14.8 if has_suspended_in_class else 16.2
+        row_h_cm = min(0.62, max(0.25, available_height_cm / total_rows_to_fit))
         row_h_twips = int(row_h_cm * 567)
+        cell_font_sz = 10.0 if row_h_cm >= 0.48 else 9.0
 
         if idx_sheet > 0:
             doc.add_section(WD_SECTION.NEW_PAGE)
@@ -1064,7 +1069,9 @@ def generate_custom_weekly_pdf(
                     r_cells[0],
                     ret_display,
                     bold=True,
-                    font_size=(8.0 if is_suspended else 9.0),
+                    font_size=(
+                        max(8.0, cell_font_sz - 1.0) if is_suspended else cell_font_sz
+                    ),
                     bg_color=susp_bg,
                     align=WD_ALIGN_PARAGRAPH.CENTER,
                     nowrap=True,
@@ -1075,7 +1082,7 @@ def generate_custom_weekly_pdf(
                 format_cell(
                     r_cells[0],
                     "",
-                    font_size=9.0,
+                    font_size=cell_font_sz,
                     align=WD_ALIGN_PARAGRAPH.CENTER,
                     nowrap=True,
                 )
@@ -1084,7 +1091,7 @@ def generate_custom_weekly_pdf(
                 r_cells[1],
                 st_name,
                 bold=is_suspended,
-                font_size=9.0,
+                font_size=cell_font_sz,
                 bg_color=susp_bg,
                 align=WD_ALIGN_PARAGRAPH.RIGHT,
                 nowrap=True,
@@ -1225,7 +1232,8 @@ def generate_custom_weekly_pdf(
                 remove_all_borders(row_admin[c_idx])
                 c_idx += 1
 
-        _append_weekly_legal_note(doc, total_students_count)
+        if has_suspended_in_class:
+            _append_weekly_legal_note(doc, total_students_count)
 
     docx_path = os.path.join(tempfile.gettempdir(), f"temp_grilles_{os.getpid()}.docx")
     doc.save(docx_path)
@@ -1375,10 +1383,14 @@ def generate_standard_weekly_pdf(
         valid_names = [name for name in students if name]
         name_width_cm = 3.2
         total_students_count = len(valid_names)
-        total_rows_to_fit = total_students_count + 4
-        available_height_cm = 14.0
-        row_h_cm = min(0.44, max(0.24, available_height_cm / total_rows_to_fit))
+        has_suspended_in_class = any(
+            str(n).strip().lower() in suspended_set for n in valid_names
+        )
+        total_rows_to_fit = max(1, len(students))
+        available_height_cm = 14.8 if has_suspended_in_class else 16.2
+        row_h_cm = min(0.62, max(0.25, available_height_cm / total_rows_to_fit))
         row_h_twips = int(row_h_cm * 567)
+        cell_font_sz = 10.0 if row_h_cm >= 0.48 else 9.0
 
         if idx_sheet > 0:
             doc.add_section(WD_SECTION.NEW_PAGE)
@@ -1572,7 +1584,9 @@ def generate_standard_weekly_pdf(
                     r_cells[0],
                     ret_display,
                     bold=True,
-                    font_size=(8.0 if is_suspended else 9.0),
+                    font_size=(
+                        max(8.0, cell_font_sz - 1.0) if is_suspended else cell_font_sz
+                    ),
                     bg_color=susp_bg,
                     align=WD_ALIGN_PARAGRAPH.CENTER,
                     nowrap=True,
@@ -1583,7 +1597,7 @@ def generate_standard_weekly_pdf(
                 format_cell(
                     r_cells[0],
                     "",
-                    font_size=9.0,
+                    font_size=cell_font_sz,
                     align=WD_ALIGN_PARAGRAPH.CENTER,
                     nowrap=True,
                 )
@@ -1592,7 +1606,7 @@ def generate_standard_weekly_pdf(
                 r_cells[1],
                 st_name,
                 bold=is_suspended,
-                font_size=9.0,
+                font_size=cell_font_sz,
                 bg_color=susp_bg,
                 align=WD_ALIGN_PARAGRAPH.RIGHT,
                 nowrap=True,
@@ -1738,7 +1752,8 @@ def generate_standard_weekly_pdf(
                 row_admin[c_idx].width = Cm(0.1)
                 c_idx += 1
 
-        _append_weekly_legal_note(doc, total_students_count)
+        if has_suspended_in_class:
+            _append_weekly_legal_note(doc, total_students_count)
 
     docx_path = os.path.join(tempfile.gettempdir(), f"temp_grilles_{os.getpid()}.docx")
     doc.save(docx_path)
@@ -1792,7 +1807,7 @@ def generate_weekly_pdf(
         sys.stdout.write("SUCCESS\n")
         sys.stdout.flush()
     except Exception as e:
-        sys.stderr.write(f"ERROR: {str(e)}\n")
+        sys.stderr.write(f"ERROR: {e!s}\n")
         sys.stderr.flush()
         sys.exit(1)
 
@@ -1811,7 +1826,7 @@ def generate_admission_permit(data):
         sys.stdout.write("SUCCESS\n")
         sys.stdout.flush()
     except Exception as e:
-        sys.stderr.write(f"ERROR: {str(e)}\n")
+        sys.stderr.write(f"ERROR: {e!s}\n")
         sys.stderr.flush()
         sys.exit(1)
 
@@ -2214,11 +2229,26 @@ def enrich_student(st, tuteurs_map):
 
     dob = str(
         st.get("birth_date") or st.get("dob") or st.get("date_naissance") or ""
-    ).strip()[:10]
-    if "-" in dob and len(dob) == 10:
-        p = dob.split("-")
-        if len(p[0]) == 4:
-            dob = f"{p[2]}/{p[1]}/{p[0]}"
+    ).strip()
+    if dob:
+        try:
+            num_dob = float(dob.replace(",", "."))
+            if 15000 <= num_dob <= 65000:
+                dt_dob = datetime(1899, 12, 30) + timedelta(days=round(num_dob))
+                dob = dt_dob.strftime("%d/%m/%Y")
+        except Exception:
+            pass
+        dob = re.split(r"[T\s]+", dob)[0].strip()
+        m_ymd = re.match(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$", dob)
+        m_dmy = re.match(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$", dob)
+        if m_ymd:
+            dob = (
+                f"{int(m_ymd.group(3)):02d}/{int(m_ymd.group(2)):02d}/{m_ymd.group(1)}"
+            )
+        elif m_dmy:
+            dob = (
+                f"{int(m_dmy.group(1)):02d}/{int(m_dmy.group(2)):02d}/{m_dmy.group(3)}"
+            )
 
     t_info = tuteurs_map.get(massar, {})
     parent_name = _pick_first_valid(
@@ -3672,7 +3702,7 @@ def render_hospital_transfer_html(
         ".title-banner{text-align:center;font-size:16pt;background:#d3d3d3;border:1.5px solid #000;padding:5px;margin-bottom:12px;}"
         ".info{margin:8px auto;font-size:12.5pt;} .info td{padding:3px 8px;}"
         ".dot-line{border-bottom:1.5px dotted #000;height:20px;margin-bottom:4px;}"
-        ".hosp-box{border:1.5px solid #000;height:130px;padding:8px;margin-top:20px;}"
+        ".hosp-box{border-top:1.5px solid #000;border-left:1.5px solid #000;border-right:1.5px solid #000;height:155px;padding:8px;margin-top:20px;}"
         "</style></head><body>" + pages_html + "</body></html>"
     )
 
@@ -3914,7 +3944,7 @@ def generate_admin_document(data):
         sys.stdout.write("SUCCESS\n")
         sys.stdout.flush()
     except Exception as e:
-        sys.stderr.write(f"ERROR: {str(e)}\n")
+        sys.stderr.write(f"ERROR: {e!s}\n")
         sys.stderr.flush()
         sys.exit(1)
 
@@ -3950,12 +3980,15 @@ def _notes_format_cell(
         shading = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{bg_color}"/>')
         tcPr.append(shading)
     for p in cell.paragraphs:
+        pPr = p._p.get_or_add_pPr()
+        if has_arabic:
+            for old_bidi in pPr.findall(qn("w:bidi")):
+                pPr.remove(old_bidi)
+            pPr.insert(0, parse_xml(f"<w:bidi {nsdecls('w')}/>"))
         p.alignment = align
         p.paragraph_format.space_before = Pt(0)
         p.paragraph_format.space_after = Pt(0)
         p.paragraph_format.line_spacing = line_spacing
-        if has_arabic:
-            p._p.get_or_add_pPr().append(parse_xml(f"<w:bidi {nsdecls('w')}/>"))
         for run in p.runs:
             run.font.name = "Times New Roman"
             run.font.size = Pt(font_size)
@@ -3963,6 +3996,8 @@ def _notes_format_cell(
             rPr = run._element.get_or_add_rPr()
             rPr.rFonts.set(qn("w:cs"), "Times New Roman")
             if has_arabic:
+                for old_rtl in rPr.findall(qn("w:rtl")):
+                    rPr.remove(old_rtl)
                 rPr.append(OxmlElement("w:rtl"))
 
 
@@ -4077,8 +4112,7 @@ def generate_teacher_notes_docx_pdf(data):
                             "avg": str(st.get("avg") or ""),
                         }
                     )
-                    if len(nm) > max_name_len:
-                        max_name_len = len(nm)
+                    max_name_len = max(max_name_len, len(nm))
             else:
                 students_data = [
                     {"name": "", "scores": [""] * num_exams, "avg": ""}
@@ -4089,54 +4123,50 @@ def generate_teacher_notes_docx_pdf(data):
             student_count = len(students_data)
             if student_count <= 20:
                 font_size, padding_top_bottom, line_spacing, top_bottom_margin = (
-                    11.0,
-                    24,
-                    1.25,
-                    Cm(0.5),
+                    10.5,
+                    18,
+                    1.15,
+                    Cm(0.35),
                 )
             elif student_count <= 26:
                 font_size, padding_top_bottom, line_spacing, top_bottom_margin = (
-                    10.5,
-                    16,
-                    1.15,
-                    Cm(0.4),
+                    10.0,
+                    12,
+                    1.10,
+                    Cm(0.35),
                 )
             elif student_count <= 32:
                 font_size, padding_top_bottom, line_spacing, top_bottom_margin = (
-                    10.0,
-                    10,
-                    1.05,
-                    Cm(0.4),
+                    9.5,
+                    7,
+                    1.02,
+                    Cm(0.32),
                 )
             elif student_count <= 36:
                 font_size, padding_top_bottom, line_spacing, top_bottom_margin = (
-                    9.5,
-                    6,
-                    1.0,
-                    Cm(0.35),
+                    9.0,
+                    4,
+                    0.98,
+                    Cm(0.30),
                 )
             elif student_count <= 40:
                 font_size, padding_top_bottom, line_spacing, top_bottom_margin = (
-                    8.5,
-                    3,
-                    0.98,
-                    Cm(0.3),
+                    8.3,
+                    2,
+                    0.95,
+                    Cm(0.28),
                 )
             else:
                 font_size, padding_top_bottom, line_spacing, top_bottom_margin = (
-                    7.5,
+                    7.4,
                     1,
-                    0.95,
-                    Cm(0.3),
+                    0.92,
+                    Cm(0.25),
                 )
 
-            ret_col_width = (
-                Cm(0.95)
-                if font_size >= 10.5
-                else (Cm(0.88) if font_size >= 9.5 else Cm(0.80))
-            )
+            ret_col_width = Cm(0.85)
             tight_name_width = round(
-                max(3.6, min(5.8, 0.7 + (max_name_len * font_size * 0.016))), 2
+                max(3.9, min(5.4, 0.8 + (max_name_len * font_size * 0.015))), 2
             )
             name_col_width = Cm(tight_name_width)
 
@@ -4155,35 +4185,52 @@ def generate_teacher_notes_docx_pdf(data):
 
             header_table = doc.add_table(rows=1, cols=6)
             header_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+            header_table.autofit = False
             _notes_remove_table_borders(header_table)
-            header_table._tbl.tblPr.append(parse_xml(f"<w:bidiVisual {nsdecls('w')}/>"))
+            hdr_tblPr = header_table._tbl.tblPr
+            hdr_tblPr.append(parse_xml(f"<w:bidiVisual {nsdecls('w')}/>"))
+            hdr_tblPr.append(parse_xml(f'<w:tblLayout {nsdecls("w")} w:type="fixed"/>'))
+            hdr_tblPr.append(
+                parse_xml(f'<w:tblW {nsdecls("w")} w:w="16384" w:type="dxa"/>')
+            )
+            old_hdr_grid = header_table._tbl.find(qn("w:tblGrid"))
+            if old_hdr_grid is not None:
+                header_table._tbl.remove(old_hdr_grid)
+            hdr_grid = OxmlElement("w:tblGrid")
+            eq_hdr_cm = 28.9 / 6.0
+            eq_hdr_tw = int(round(eq_hdr_cm * 566.929))
+            for _ in range(6):
+                gc = OxmlElement("w:gridCol")
+                gc.set(qn("w:w"), str(eq_hdr_tw))
+                hdr_grid.append(gc)
+            hdr_tblPr.addnext(hdr_grid)
 
             _notes_header_arabic(header_table.cell(0, 0), "ورقة التنقيط", "")
             _notes_header_latin_reversed(header_table.cell(0, 1), "القسم", classe_code)
             _notes_header_arabic(header_table.cell(0, 2), "الدورة", session_clean)
             _notes_header_teacher(header_table.cell(0, 3), teacher)
             _notes_header_arabic(header_table.cell(0, 4), "المادة", subject)
-            _notes_header_arabic(header_table.cell(0, 5), "السنة", year)
+            _notes_header_arabic(header_table.cell(0, 5), "الموسم الدراسي", year)
 
-            h_widths = [Cm(2.3), Cm(3.2), Cm(2.8), Cm(7.8), Cm(6.5), Cm(3.5)]
-            for i, w in enumerate(h_widths):
+            for i in range(6):
                 cell = header_table.cell(0, i)
-                cell.width = w
-                set_cell_margins(cell, top=2, bottom=2, left=2, right=2)
+                cell.width = Cm(eq_hdr_cm)
+                set_cell_margins(cell, top=2, bottom=2, left=4, right=4)
 
             p_space = doc.add_paragraph()
             p_space.paragraph_format.space_before = Pt(0)
             p_space.paragraph_format.space_after = Pt(0)
-            p_space.paragraph_format.line_spacing = 0.5
+            p_space.paragraph_format.line_spacing = 0.4
 
             widths = [ret_col_width, name_col_width]
             if has_activities:
-                # توسيع خانة المشاركة وخانة التحضير لمنع انقطاع الأحرف
-                widths.extend([Cm(1.55), Cm(1.15), Cm(1.55), Cm(1.15), Cm(1.2)])
-                widths.append(Cm(1.3))
-            widths.extend([Cm(1.2)] * num_exams)
-            widths.append(Cm(1.3))
-            notes_width = Cm(max(2.0, 28.9 - sum(w / 360000.0 for w in widths)))
+                # توحيد عرض الخانات الخمس للأنشطة المندمجة وتوسيعها + توسيع خانة نقطة الأنشطة
+                widths.extend([Cm(1.55), Cm(1.55), Cm(1.55), Cm(1.55), Cm(1.55)])
+                widths.append(Cm(1.65))
+            widths.extend([Cm(1.20)] * num_exams)
+            widths.append(Cm(1.55))
+            used_cm = sum(w.cm if hasattr(w, "cm") else (w / 360000.0) for w in widths)
+            notes_width = Cm(max(2.0, 28.9 - used_cm))
             widths.append(notes_width)
 
             table = doc.add_table(rows=len(students_data) + 2, cols=len(widths))
@@ -4252,17 +4299,20 @@ def generate_teacher_notes_docx_pdf(data):
                     align=WD_ALIGN_PARAGRAPH.CENTER,
                     line_spacing=line_spacing,
                 )
+                sub_hdr_fs = min(8.5, max(7.2, font_size - 1.5))
                 for idx, sub_title in enumerate(
                     ["المشاركة", "الغياب", "التحضير", "السلوك", "التحفيز"]
                 ):
+                    sub_c = all_rows_cells[1][current_col + idx]
                     _notes_format_cell(
-                        all_rows_cells[1][current_col + idx],
+                        sub_c,
                         sub_title,
                         bold=True,
-                        font_size=max(7.0, font_size - 1.0),
+                        font_size=sub_hdr_fs,
                         align=WD_ALIGN_PARAGRAPH.CENTER,
-                        line_spacing=line_spacing,
+                        line_spacing=1.0,
                     )
+                    set_cell_margins(sub_c, top=2, bottom=2, left=8, right=8)
                 current_col += 5
                 cell_act_tot = all_rows_cells[0][current_col].merge(
                     all_rows_cells[1][current_col]
@@ -4271,11 +4321,12 @@ def generate_teacher_notes_docx_pdf(data):
                     cell_act_tot,
                     "نقطة\nالأنشطة",
                     bold=True,
-                    font_size=font_size,
+                    font_size=min(9.0, max(7.5, font_size - 1.0)),
                     bg_color="F2F2F2",
                     align=WD_ALIGN_PARAGRAPH.CENTER,
-                    line_spacing=line_spacing,
+                    line_spacing=1.0,
                 )
+                set_cell_margins(cell_act_tot, top=2, bottom=2, left=8, right=8)
                 current_col += 1
 
             start_exam_col = current_col
@@ -4427,17 +4478,44 @@ def generate_teacher_notes_docx_pdf(data):
                     right=60,
                 )
 
+            max_row_cm = min(0.68, max(0.30, 16.4 / max(1, student_count)))
+            max_row_tw = int(round(max_row_cm * 566.929))
+            for r_obj in table.rows[2:]:
+                trPr_r = r_obj._tr.get_or_add_trPr()
+                trH_r = OxmlElement("w:trHeight")
+                trH_r.set(qn("w:val"), str(max_row_tw))
+                trH_r.set(qn("w:hRule"), "exact")
+                trPr_r.append(trH_r)
+
             sig_table = doc.add_table(rows=1, cols=2)
             sig_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+            sig_table.autofit = False
             _notes_remove_table_borders(sig_table)
-            sig_table._tbl.tblPr.append(parse_xml(f"<w:bidiVisual {nsdecls('w')}/>"))
+            sig_tblPr = sig_table._tbl.tblPr
+            sig_tblPr.append(parse_xml(f"<w:bidiVisual {nsdecls('w')}/>"))
+            sig_tblPr.append(parse_xml(f'<w:tblLayout {nsdecls("w")} w:type="fixed"/>'))
+            sig_tblPr.append(
+                parse_xml(f'<w:tblW {nsdecls("w")} w:w="16384" w:type="dxa"/>')
+            )
+            old_sig_grid = sig_table._tbl.find(qn("w:tblGrid"))
+            if old_sig_grid is not None:
+                sig_table._tbl.remove(old_sig_grid)
+            sig_grid = OxmlElement("w:tblGrid")
+            for _ in range(2):
+                gc = OxmlElement("w:gridCol")
+                gc.set(qn("w:w"), "8192")
+                sig_grid.append(gc)
+            sig_tblPr.addnext(sig_grid)
+
+            sig_table.cell(0, 0).width = Cm(14.45)
+            sig_table.cell(0, 1).width = Cm(14.45)
             _notes_format_cell(
                 sig_table.cell(0, 0),
                 "اسم وتوقيع الأستاذ(ة):",
                 bold=True,
                 font_size=10.5,
                 align=WD_ALIGN_PARAGRAPH.RIGHT,
-                line_spacing=1.2,
+                line_spacing=1.1,
             )
             _notes_format_cell(
                 sig_table.cell(0, 1),
@@ -4445,14 +4523,10 @@ def generate_teacher_notes_docx_pdf(data):
                 bold=True,
                 font_size=10.5,
                 align=WD_ALIGN_PARAGRAPH.LEFT,
-                line_spacing=1.2,
+                line_spacing=1.1,
             )
-            set_cell_margins(
-                sig_table.cell(0, 0), top=120, bottom=1134, left=80, right=80
-            )
-            set_cell_margins(
-                sig_table.cell(0, 1), top=120, bottom=1134, left=80, right=80
-            )
+            set_cell_margins(sig_table.cell(0, 0), top=60, bottom=20, left=20, right=20)
+            set_cell_margins(sig_table.cell(0, 1), top=60, bottom=20, left=20, right=20)
 
         docx_path = os.path.join(
             tempfile.gettempdir(), f"temp_notes_{os.getpid()}.docx"
@@ -4464,7 +4538,7 @@ def generate_teacher_notes_docx_pdf(data):
         sys.stdout.write("SUCCESS\n")
         sys.stdout.flush()
     except Exception as e:
-        sys.stderr.write(f"ERROR: {str(e)}\n")
+        sys.stderr.write(f"ERROR: {e!s}\n")
         sys.stderr.flush()
         sys.exit(1)
 
@@ -4498,6 +4572,7 @@ def run_background_prewarm(data):
     students = data.get("students") or []
     cache_db_path = data.get("cache_db_path") or ""
 
+    timetable_rows = data.get("timetable") or []
     for mon_str in (this_mon_str, next_mon_str):
         if all_classes:
             out_std = os.path.join(cache_dir, f"weekly_standard_{mon_str}.pdf")
@@ -4512,6 +4587,20 @@ def run_background_prewarm(data):
                     )
                 except Exception:
                     pass
+            if timetable_rows:
+                out_cus = os.path.join(cache_dir, f"weekly_custom_{mon_str}.pdf")
+                if not os.path.exists(out_cus):
+                    try:
+                        generate_custom_weekly_pdf(
+                            mon_str,
+                            all_classes,
+                            out_cus,
+                            action="generate",
+                            students_data=students,
+                            timetable_data=timetable_rows,
+                        )
+                    except Exception:
+                        pass
 
     blank_types = [
         "medical_check",
@@ -4525,6 +4614,9 @@ def run_background_prewarm(data):
         "collective_educational_report",
         "zero_grade_report",
         "hospital_transfer_report",
+        "attendance_list_sheet",
+        "dropout_parent_consent",
+        "support_compensation_minutes",
     ]
     for b_type in blank_types:
         out_b = os.path.join(cache_dir, f"blank_{b_type}.pdf")

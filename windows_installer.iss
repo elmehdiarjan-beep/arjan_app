@@ -1,6 +1,6 @@
 [Setup]
 AppName=التدبير الاداري
-AppVersion=2.0.6
+AppVersion=2.0.7
 AppPublisher=ARJAN
 DefaultDirName={autopf}\ArjanAdminERP
 DefaultGroupName=التدبير الاداري

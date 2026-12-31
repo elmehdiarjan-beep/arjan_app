@@ -6,7 +6,12 @@ class CloudAiService {
 
   static const String _docCollection = 'system_config';
   static const String _docId = 'ai_settings';
+  static const String _robotMemoryDocId = 'robot_global_memory';
   static const String _prefsCacheKey = 'arjan_cloud_ai_settings_cache_v1';
+  static const String _robotGlobalCacheKey =
+      'arjan_robot_global_memory_cache_v1';
+  static const String _robotSessionCacheKey =
+      'arjan_robot_session_history_v1';
 
   static const Map<String, dynamic> _defaultSettings = {
     'enabled': true,
@@ -14,21 +19,28 @@ class CloudAiService {
     'vision_model': 'gemini-2.5-flash',
     'text_model': 'gemini-2.5-flash',
     'gemini_keys': <String>[],
+    'groq_keys': <String>[],
+    'openrouter_keys': <String>[],
     'fallback_provider': 'groq',
     'fallback_key': '',
-    'fallback_model': 'meta-llama/llama-4-scout-17b-16e-instruct',
+    'fallback_model': 'openai/gpt-oss-120b',
   };
 
   static Map<String, dynamic> _settings =
-      Map<String, dynamic>.from(_defaultSettings);
+  Map<String, dynamic>.from(_defaultSettings);
+  static String _customSchoolKey = '';
+  static String _currentSchoolCode = '';
   static StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
-      _subscription;
+  _subscription;
   static bool _initialized = false;
   static int _currentKeyIndex = 0;
 
+  /// تخزين أوقات التبريد لكل مفتاح/نموذج عند انتهاء الحصة (429 / 403)
+  static final Map<String, DateTime> _cooldownUntil = {};
+
   /// إشعار الواجهات بحالة الاتصال والنموذج النشط
   static final ValueNotifier<CloudAiStatus> statusNotifier =
-      ValueNotifier<CloudAiStatus>(
+  ValueNotifier<CloudAiStatus>(
     const CloudAiStatus(
       enabled: true,
       activeModel: 'gemini-2.5-flash',
@@ -53,13 +65,14 @@ class CloudAiService {
           .toLowerCase();
   static String get fallbackKey =>
       (_settings['fallback_key'] ?? '').toString().trim();
-  static String get fallbackModel => (_settings['fallback_model'] ??
-          'meta-llama/llama-4-scout-17b-16e-instruct')
-      .toString()
-      .trim();
+  static String get fallbackModel =>
+      (_settings['fallback_model'] ?? 'openai/gpt-oss-120b')
+          .toString()
+          .trim();
+  static String get customSchoolKey => _customSchoolKey;
 
-  static List<String> get geminiKeys {
-    final raw = _settings['gemini_keys'];
+  static List<String> _extractStringList(String key) {
+    final raw = _settings[key];
     if (raw is List) {
       return raw
           .map((e) => e.toString().trim())
@@ -69,14 +82,82 @@ class CloudAiService {
     return <String>[];
   }
 
+  static List<String> get geminiKeys => _extractStringList('gemini_keys');
+  static List<String> get groqKeys {
+    final list = _extractStringList('groq_keys');
+    if (fallbackProvider == 'groq' &&
+        fallbackKey.isNotEmpty &&
+        !list.contains(fallbackKey)) {
+      list.add(fallbackKey);
+    }
+    return list;
+  }
+
+  static List<String> get openRouterKeys {
+    final list = _extractStringList('openrouter_keys');
+    if (fallbackProvider == 'openrouter' &&
+        fallbackKey.isNotEmpty &&
+        !list.contains(fallbackKey)) {
+      list.add(fallbackKey);
+    }
+    return list;
+  }
+
+  static String detectProviderFromKey(String key) {
+    final k = key.trim();
+    if (k.startsWith('gsk_')) return 'groq';
+    if (k.startsWith('sk-or-')) return 'openrouter';
+    if (k.startsWith('AIza')) return 'gemini';
+    return 'gemini';
+  }
+
+  static bool _isOnCooldown(String slotId) {
+    final until = _cooldownUntil[slotId];
+    if (until == null) return false;
+    if (DateTime.now().isAfter(until)) {
+      _cooldownUntil.remove(slotId);
+      return false;
+    }
+    return true;
+  }
+
+  static void _markCooldown(String slotId, int seconds) {
+    final safeSecs = seconds < 10 ? 60 : seconds;
+    _cooldownUntil[slotId] = DateTime.now().add(Duration(seconds: safeSecs));
+  }
+
+  static void _notifyStatus({required bool synced}) {
+    final totalKeys = geminiKeys.length +
+        groqKeys.length +
+        openRouterKeys.length +
+        (_customSchoolKey.isNotEmpty ? 1 : 0);
+    statusNotifier.value = CloudAiStatus(
+      enabled: enabled,
+      activeModel: visionModel.isNotEmpty ? visionModel : textModel,
+      provider: _customSchoolKey.isNotEmpty
+          ? detectProviderFromKey(_customSchoolKey)
+          : primaryProvider,
+      keysCount: totalKeys,
+      hasFallback: groqKeys.isNotEmpty ||
+          openRouterKeys.isNotEmpty ||
+          fallbackKey.isNotEmpty,
+      syncedFromCloud: synced,
+    );
+  }
+
   /// يُستدعى مباشرة بعد Firebase.initializeApp()
   static Future<void> initialize() async {
     if (_initialized) return;
     _initialized = true;
 
-    // 1. تحميل النسخة الاحتياطية المحلية للعمل الفوري دون انتظار الشبكة
     try {
       final prefs = await SharedPreferences.getInstance();
+      _currentSchoolCode =
+          (prefs.getString('school_code') ?? '').trim().toUpperCase();
+      if (_currentSchoolCode.isNotEmpty) {
+        _customSchoolKey =
+            (prefs.getString('custom_ai_key_$_currentSchoolCode') ?? '').trim();
+      }
       final cachedJson = prefs.getString(_prefsCacheKey);
       if (cachedJson != null && cachedJson.isNotEmpty) {
         final decoded = jsonDecode(cachedJson);
@@ -88,16 +169,19 @@ class CloudAiService {
       debugPrint('CloudAiService cache read error: $e');
     }
 
-    // 2. الاشتراك اللحظي في وثيقة Firestore العامة وإنشاؤها تلقائياً إذا لم توجد
+    if (_currentSchoolCode.isNotEmpty && _currentSchoolCode != 'XYZ') {
+      unawaited(loadCustomSchoolKey(_currentSchoolCode));
+    }
+
     try {
       final docRef =
-          FirebaseFirestore.instance.collection(_docCollection).doc(_docId);
+      FirebaseFirestore.instance.collection(_docCollection).doc(_docId);
 
       unawaited(_ensureDefaultDocumentExists(docRef));
 
       _subscription?.cancel();
       _subscription = docRef.snapshots().listen(
-        (snapshot) async {
+            (snapshot) async {
           if (!snapshot.exists || snapshot.data() == null) {
             await _ensureDefaultDocumentExists(docRef);
             return;
@@ -115,11 +199,77 @@ class CloudAiService {
     }
   }
 
+  static Future<String> loadCustomSchoolKey(String schoolCode) async {
+    final cleanCode = schoolCode.trim().toUpperCase();
+    if (cleanCode.isEmpty) return '';
+    _currentSchoolCode = cleanCode;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final localKey =
+      (prefs.getString('custom_ai_key_$cleanCode') ?? '').trim();
+      if (localKey.isNotEmpty) {
+        _customSchoolKey = localKey;
+        _notifyStatus(synced: statusNotifier.value.syncedFromCloud);
+      }
+      if (cleanCode != 'XYZ') {
+        final doc = await FirebaseFirestore.instance
+            .collection('schools')
+            .doc(cleanCode)
+            .get()
+            .timeout(const Duration(seconds: 5));
+        if (doc.exists && doc.data() != null) {
+          final cloudKey = (doc.data()!['custom_ai_key'] ?? '').toString().trim();
+          if (cloudKey != _customSchoolKey) {
+            _customSchoolKey = cloudKey;
+            if (cloudKey.isEmpty) {
+              await prefs.remove('custom_ai_key_$cleanCode');
+            } else {
+              await prefs.setString('custom_ai_key_$cleanCode', cloudKey);
+            }
+            _notifyStatus(synced: true);
+          }
+        }
+      }
+    } catch (_) {}
+    return _customSchoolKey;
+  }
+
+  static Future<void> setCustomSchoolKey(
+      String schoolCode, String newKey) async {
+    final cleanCode = schoolCode.trim().toUpperCase();
+    final trimmedKey = newKey.trim();
+    _currentSchoolCode = cleanCode;
+    _customSchoolKey = trimmedKey;
+    _notifyStatus(synced: statusNotifier.value.syncedFromCloud);
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (trimmedKey.isEmpty) {
+        await prefs.remove('custom_ai_key_$cleanCode');
+      } else {
+        await prefs.setString('custom_ai_key_$cleanCode', trimmedKey);
+      }
+    } catch (_) {}
+
+    if (cleanCode.isNotEmpty && cleanCode != 'XYZ') {
+      await FirebaseFirestore.instance
+          .collection('schools')
+          .doc(cleanCode)
+          .set({
+        'custom_ai_key': trimmedKey,
+        'updated_at': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true)).timeout(const Duration(seconds: 6));
+    }
+  }
+
   /// تحديث فوري يدوي للمزامنة مع السحابة
   static Future<bool> refreshSync() async {
     try {
+      if (_currentSchoolCode.isNotEmpty && _currentSchoolCode != 'XYZ') {
+        await loadCustomSchoolKey(_currentSchoolCode);
+      }
       final docRef =
-          FirebaseFirestore.instance.collection(_docCollection).doc(_docId);
+      FirebaseFirestore.instance.collection(_docCollection).doc(_docId);
       final snap = await docRef.get(const GetOptions(source: Source.server));
       if (!snap.exists || snap.data() == null) {
         await _ensureDefaultDocumentExists(docRef);
@@ -136,8 +286,8 @@ class CloudAiService {
   }
 
   static Future<void> _ensureDefaultDocumentExists(
-    DocumentReference<Map<String, dynamic>> docRef,
-  ) async {
+      DocumentReference<Map<String, dynamic>> docRef,
+      ) async {
     try {
       final snap = await docRef.get();
       if (!snap.exists) {
@@ -161,15 +311,7 @@ class CloudAiService {
     }
     _settings = merged;
     if (_currentKeyIndex >= geminiKeys.length) _currentKeyIndex = 0;
-
-    statusNotifier.value = CloudAiStatus(
-      enabled: enabled,
-      activeModel: visionModel.isNotEmpty ? visionModel : textModel,
-      provider: primaryProvider,
-      keysCount: geminiKeys.length,
-      hasFallback: fallbackKey.isNotEmpty,
-      syncedFromCloud: synced,
-    );
+    _notifyStatus(synced: synced);
   }
 
   static Future<void> _saveCache(Map<String, dynamic> raw) async {
@@ -192,23 +334,351 @@ class CloudAiService {
     } catch (_) {}
   }
 
-  /// توليد نص باستخدام التناوب الذكي بين مفاتيح Gemini ثم المزود الاحتياطي
-  /// يدعم إرفاق ملف صوتي أو وسيط اختياري (mediaBytes + mediaMimeType)
+  // ==================== ذاكرة الروبو التراكمية العامة ====================
+  static Future<List<Map<String, String>>> loadGlobalRobotMemory() async {
+    List<Map<String, String>> result = [];
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final cached = prefs.getString(_robotGlobalCacheKey);
+      if (cached != null && cached.isNotEmpty) {
+        final decoded = jsonDecode(cached);
+        if (decoded is List) {
+          result = decoded
+              .whereType<Map>()
+              .map((e) => {
+            'q': (e['q'] ?? '').toString(),
+            'a': (e['a'] ?? '').toString(),
+          })
+              .where((e) => e['q']!.isNotEmpty && e['a']!.isNotEmpty)
+              .take(50)
+              .toList();
+        }
+      }
+    } catch (_) {}
+
+    try {
+      final doc = await FirebaseFirestore.instance
+          .collection(_docCollection)
+          .doc(_robotMemoryDocId)
+          .get()
+          .timeout(const Duration(seconds: 5));
+      if (doc.exists && doc.data()?['learned_qa'] is List) {
+        final cloudList = (doc.data()!['learned_qa'] as List)
+            .whereType<Map>()
+            .map((e) => {
+          'q': (e['q'] ?? '').toString(),
+          'a': (e['a'] ?? '').toString(),
+        })
+            .where((e) => e['q']!.isNotEmpty && e['a']!.isNotEmpty)
+            .take(50)
+            .toList();
+        result = cloudList;
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_robotGlobalCacheKey, jsonEncode(result));
+      }
+    } catch (_) {}
+    return result;
+  }
+
+  static String _sanitizeForGlobalMemory(
+      String input, {
+        String schoolName = '',
+        String adminName = '',
+      }) {
+    var s = input.trim();
+    if (schoolName.trim().length >= 3) {
+      s = s.replaceAll(schoolName.trim(), 'المؤسسة');
+    }
+    if (adminName.trim().length >= 3) {
+      s = s.replaceAll(adminName.trim(), 'المسؤول');
+    }
+    s = s.replaceAll(
+        RegExp(r'(?:\+?212|00212|0)\s*[567](?:[\s\-.]?\d){8}'), '[رقم_هاتف]');
+    s = s.replaceAll(RegExp(r'\b\d{8,}\b'), '[رقم]');
+    s = s.replaceAll(RegExp(r'\b[A-Za-z]\d{7,11}\b'), '[رمز_مسار]');
+    s = s.replaceAll(
+      RegExp(r'(?:التلميذ|التلميذة|الأستاذ|الأستاذة|الولي)\s+[\u0600-\u06FF]+(?:\s+[\u0600-\u06FF]+)?'),
+      'المعني بالأمر',
+    );
+    return s.replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
+  static bool _isGeneralAppQuestion(String q) {
+    final l = q.toLowerCase();
+    const appKeywords = [
+      'كيف',
+      'كيفاش',
+      'شنو',
+      'ما هو',
+      'ما هي',
+      'استيراد',
+      'تصدير',
+      'مسار',
+      'أولياء',
+      'اولياء',
+      'تلاميذ',
+      'أساتذة',
+      'اساتذة',
+      'استعمال الزمن',
+      'fet',
+      'edge',
+      '9222',
+      'غياب',
+      'وثيقة',
+      'وثائق',
+      'ترويسة',
+      'شعار',
+      'مظهر',
+      'تقرير',
+      'نقط',
+      'دفتر التنقيط',
+      'حركية',
+      'موقوف',
+      'واتساب',
+      'sms',
+      'csv',
+      'xlsx',
+      'pdf',
+      'بوابة',
+      'مفتاح',
+    ];
+    return appKeywords.any((k) => l.contains(k));
+  }
+
+  static Future<void> saveToGlobalRobotMemory(
+      String rawQuestion,
+      String rawAnswer, {
+        String schoolName = '',
+        String adminName = '',
+      }) async {
+    if (rawQuestion.trim().length < 6 || rawAnswer.trim().length < 15) return;
+    if (!_isGeneralAppQuestion(rawQuestion)) return;
+
+    final cleanQ = _sanitizeForGlobalMemory(rawQuestion,
+        schoolName: schoolName, adminName: adminName);
+    var cleanA = _sanitizeForGlobalMemory(rawAnswer,
+        schoolName: schoolName, adminName: adminName);
+    if (cleanA.length > 550) cleanA = '${cleanA.substring(0, 547)}...';
+    if (cleanQ.isEmpty || cleanA.isEmpty) return;
+
+    try {
+      final list = await loadGlobalRobotMemory();
+      list.removeWhere((e) =>
+      (e['q'] ?? '').trim().toLowerCase() == cleanQ.toLowerCase());
+      list.insert(0, {'q': cleanQ, 'a': cleanA});
+      final trimmed = list.take(50).toList();
+
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_robotGlobalCacheKey, jsonEncode(trimmed));
+
+      await FirebaseFirestore.instance
+          .collection(_docCollection)
+          .doc(_robotMemoryDocId)
+          .set({
+        'learned_qa': trimmed,
+        'updated_at': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true)).timeout(const Duration(seconds: 6));
+    } catch (_) {}
+  }
+
+  // ==================== ذاكرة الجلسة المحلية (آخر 10 رسائل) ====================
+  static Future<List<Map<String, String>>> loadRobotSessionHistory() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_robotSessionCacheKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          final items = decoded
+              .whereType<Map>()
+              .map((e) => {
+            'role': (e['role'] ?? 'bot').toString(),
+            'text': (e['text'] ?? '').toString(),
+          })
+              .where((e) => e['text']!.isNotEmpty)
+              .toList();
+          if (items.length > 10) {
+            return items.sublist(items.length - 10);
+          }
+          return items;
+        }
+      }
+    } catch (_) {}
+    return <Map<String, String>>[];
+  }
+
+  static Future<void> saveRobotSessionHistory(
+      List<Map<String, String>> messages) async {
+    try {
+      final toSave = messages.length > 10
+          ? messages.sublist(messages.length - 10)
+          : messages;
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_robotSessionCacheKey, jsonEncode(toSave));
+    } catch (_) {}
+  }
+
+  static Future<void> clearRobotSessionHistory() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_robotSessionCacheKey);
+    } catch (_) {}
+  }
+
+  // ==================== السياق الشامل وحالة البيانات الحية ====================
+  static String getLiveMissingFilesSummary() {
+    final missing = <String>[];
+    final loaded = <String>[];
+    if (globalStudentsData.isEmpty) {
+      missing.add('ملف التلاميذ (ListEleve_*.xlsx)');
+    } else {
+      loaded.add('التلاميذ (${globalStudentsData.length})');
+    }
+    if (globalTuteursDb.isEmpty) {
+      missing.add('ملف أولياء الأمور (CSV UTF-8 عبر Power Query)');
+    } else {
+      loaded.add('أولياء الأمور (${globalTuteursDb.length})');
+    }
+    if (globalTimetableRows.isEmpty) {
+      missing.add('ملف استعمال الزمن (FET CSV)');
+    } else {
+      loaded.add('استعمال الزمن (${globalTimetableRows.length} حصة)');
+    }
+    if (globalProfsRows.isEmpty) {
+      missing.add('ملف الأطر والأساتذة (هواتف الأساتذة والإدارة)');
+    } else {
+      loaded.add('الأطر (${globalProfsRows.length})');
+    }
+    if (globalNotesRows.isEmpty) {
+      missing.add('نقط المراقبة المستمرة (CSV حسب المسالك)');
+    } else {
+      loaded.add('النقط (${globalNotesRows.length} سجل)');
+    }
+    if (globalMonthlyAbsenceRows.isEmpty) {
+      missing.add('الغياب الشهري التراكمي (اختياري)');
+    } else {
+      loaded.add('الغياب الشهري (${globalMonthlyAbsenceRows.length} سجل)');
+    }
+
+    final sb = StringBuffer();
+    if (loaded.isNotEmpty) sb.writeln('✅ الملفات المستوردة حالياً: ${loaded.join('، ')}.');
+    if (missing.isEmpty) {
+      sb.writeln('🎉 جميع الملفات الأساسية مستوردة وجاهزة!');
+    } else {
+      sb.writeln('⚠️ الملفات الناقصة حالياً: ${missing.join('، ')}.');
+    }
+    return sb.toString().trim();
+  }
+
+  static String buildRobotSystemPrompt({
+    required String schoolName,
+    required String schoolCode,
+    required List<Map<String, String>> learnedQa,
+  }) {
+    final learnedSection = learnedQa.isEmpty
+        ? ''
+        : '\n\n📚 خبرات مكتسبة من أسئلة المستعملين السابقة:\n${learnedQa.take(25).map((e) => '- س: ${e['q']}\n  ج: ${e['a']}').join('\n')}';
+
+    return '''
+أنت "مساعد أرجان الذكي" (روبوت تلميذ ودود) المدمج داخل تطبيق التدبير الإداري (Arjan Admin ERP - v${GitHubInAppUpdater.currentVersion}) الخاص بالإدارة التربوية بالمغرب.
+أجب دائماً باللغة العربية الواضحة أو الدارجة المغربية المهنية المبسطة إذا سُئلت بها، وبخطوات عملية مختصرة وواضحة.
+
+خريطة البوابات ووظائف التطبيق:
+1. لوحة القيادة: تضم 8 بوابات (مركز الاستيراد، إدارة التلاميذ والأولياء، بوابة الأساتذة، استعمال الزمن، بوابة الغياب، مولد الوثائق، الإحصاءات المتكاملة، الإعدادات).
+2. مركز الاستيراد والبيانات:
+   - ملف الأولياء: ملف CSV UTF-8 مستخرج من دمج أوراق Tuteur من ملفات مسار عبر Excel Power Query (يستخرج العمود H لـ CIN وأرقام الوصي والأب والأم)، وفيه زر "تعديل سريع لأرقام التلميذ" و"إصلاح الأرقام الخاطئة" (يحفظ التعديل تلقائياً في لائحة "معلقة بمسار").
+   - ملف التلاميذ: ملف مسار ListEleve_*.xlsx + خيار استيراد الوافدين (ListEleveRecus) والمغادرين (ListElevePartant) المرتبطة بحركية التلاميذ.
+   - الأقنان السرية: قن التلميذ (CSV) وقن الولي (Excel).
+   - ملف الأطر: تصدير قالب جاهز (liste_cadres.xlsx) انطلاقاً من استعمال الزمن وتعبئة أرقام الأساتذة وأطر الإدارة ثم استيراده.
+   - استعمال الزمن: ملف CSV المُصدّر من برنامج FET (الأعمدة: Subject, Teachers, Students Sets, Day, Hour, Room).
+   - نقط المراقبة المستمرة: ملفات CSV حسب المستوى والمسلك، ونماذج أوراق التنقيط حسب شعبة الآداب وشعبة العلوم.
+   - أجندة الفروض والعطل 077-26، الغياب الشهري التراكمي من مسار، وبوابة المواظبة والسلوك (نقطة /20 وتوقيت كل تعديل).
+   - تنبيه: ملفات .xls القديمة (97-2003) يجب حفظها بصيغة .xlsx من Excel قبل الاستيراد.
+3. إدارة التلاميذ والأولياء: البحث بالاسم/القسم/مسار/الهاتف، التحديد المتعدد، SMS/واتساب فردي وجماعي وتتابعي، الغياب اليومي، إشعار النقط، لائحة "معلقة بمسار"، البطاقة التربوية الشاملة (PDF + زيارات الولي + ملاحظات الأساتذة من تفاصيل الرد)، والأرشيف.
+4. بوابة الأساتذة: تتبع مسك النقط (الفرض 1 و2 + تذكير جماعي)، الموجهون للإدارة، الحالة الصحية، تواصل الأولياء والأساتذة، الحالات الانضباطية، ورخص الأساتذة.
+5. بوابة استعمال الزمن: جداول التلاميذ والأقسام والأساتذة (PNG / PDF / SMS)، أساتذة القسم، القاعات الشاغرة وتوافق الدعم، الرادار الآن، وأجندة المواعيد والامتحانات والعطل 077-26.
+6. مولد الوثائق المدرسية: التقرير الذكي (AI)، اللائحة، التقارير السلوكية والجماعية، دفتر التنقيط، مسك النقط الذكي، محضر الدعم والتعويض، حركية التلاميذ، مطبوع التطبيب ونقل المستشفى، الإشعارات والالتزامات، قصاصات القن السري، وأوراق الغياب الأسبوعية (عامة 8 حصص / مخصصة حسب استعمال الزمن، مع خانة "موقوف للتسوية").
+7. بوابة الغياب: الإدخال السريع برقم الترتيب أو الاسم ثم زر Space، إرسال SMS جماعي، سكان الورقة الأسبوعية بالذكاء الاصطناعي (دمج غير إتلافي)، والتعبئة التلقائية في مسار عبر Microsoft Edge على Windows (تشغيل Edge بالخيار --remote-debugging-port=9222).
+8. الإحصاءات المتكاملة: رسوم بيانية لنسبة النجاح ومقارنة الفرض 1 و2 ولائحة المهددين بالانقطاع وتصدير Excel/PDF.
+9. الإعدادات: صانع ترويسة الوزارة 600 DPI، رفع الشعارات، إدارة الأعضاء والأجهزة، الرقم السري للمسح، مفتاح الذكاء الاصطناعي الاختياري للمؤسسة، والوضع الليلي/الفاتح.
+
+حالة ملفات المؤسسة الحالية ($schoolName - $schoolCode):
+${getLiveMissingFilesSummary()}$learnedSection
+''';
+  }
+
+  static String offlineAssistantAnswer(String question,
+      {String schoolName = ''}) {
+    final q = question.toLowerCase();
+    if (q.contains('ناقص') || q.contains('ملفات') || q.contains('حالة')) {
+      return '📊 فحص الملفات الحالية لمؤسسة ${schoolName.isNotEmpty ? schoolName : 'المؤسسة'}:\n\n'
+          '${getLiveMissingFilesSummary()}\n\n'
+          '💡 لاستيراد أي ملف ناقص، افتح «مركز الاستيراد والبيانات» من لوحة القيادة.';
+    }
+    if (q.contains('اولياء') ||
+        q.contains('أولياء') ||
+        q.contains('power query') ||
+        q.contains('دمج') ||
+        q.contains('csv')) {
+      return '📌 طريقة استخراج ودمج ملف الأولياء من مسار:\n'
+          '1. صدّر ملفات التلاميذ للأقسام من مسار وضعها في مجلد واحد.\n'
+          '2. افتح Excel ← Données ← Obtenir des données ← À partir d\'un fichier ← Dossier ثم اختر ورقة Tuteur واضغط Combiner et charger.\n'
+          '3. احفظ الملف بصيغة: CSV UTF-8 (*.csv) لدعم العربية.\n'
+          '4. في التطبيق: «مركز الاستيراد» ← الزر الأصفر «ملف الأولياء» ← «استيراد / تحيين ملف جديد».';
+    }
+    if (q.contains('edge') ||
+        q.contains('مسار') ||
+        q.contains('تعبئة') ||
+        q.contains('9222') ||
+        q.contains('نربط')) {
+      return '🚀 ربط مسار بمتصفح Edge للتعبئة التلقائية (Windows):\n'
+          '1. أنشئ اختصاراً لمتصفح Edge وأضف في نهايته:\n'
+          '--remote-debugging-port=9222 --user-data-dir="C:\\EdgeMassarDebug"\n'
+          '2. افتح مسار من هذا الاختصار، سجّل الدخول، وافتح صفحة الغياب اليومي للقسم والتاريخ.\n'
+          '3. في «بوابة الغياب» سجّل المتغيبين بسرعة بزر Space ثم اضغط 🚀 «تعبئة في مسار (Edge)».\n'
+          '4. يلوّن السكربت الصفوف بالأخضر لمراجعتها ثم الضغط على حفظ يدوياً.';
+    }
+    if (q.contains('تلاميذ') ||
+        q.contains('وافد') ||
+        q.contains('مغادر') ||
+        q.contains('حركية')) {
+      return '🎓 ملفات التلاميذ وحركيتهم:\n'
+          '• الأساسي: استورد ملف مسار ListEleve_*.xlsx من الزر الأخضر «ملف التلاميذ».\n'
+          '• الوافدون (ListEleveRecus) والمغادرون (ListElevePartant): تُرفع من نفس الزر أو من مجلد «حركية التلاميذ» لطباعة طلبات وإرساليات الملفات المدرسية.';
+    }
+    if (q.contains('استعمال الزمن') || q.contains('fet')) {
+      return '📅 استيراد استعمال الزمن:\n'
+          '• صدّر جدول الحصص من برنامج FET بصيغة CSV بالأعمدة:\n'
+          'Subject, Teachers, Students Sets, Day, Hour, Room\n'
+          '• استورده من «مركز الاستيراد» ← «استعمال الزمن»، وسيرتبط تلقائياً بالأساتذة والغياب والوثائق.';
+    }
+    if (q.contains('شعار') || q.contains('ترويسة') || q.contains('لوغو')) {
+      return '🏛️ تصميم ترويسة الوزارة:\n'
+          'في «الإعدادات» اضغط على «صانع ترويسة الوزارة الاحترافي» لتحديد الأكاديمية والمديرية واسم المؤسسة وتوليد ترويسة 600 DPI بالعربية وتيفيناغ واعتمادها مباشرة في السحابة.';
+    }
+    if (q.contains('xls') || q.contains('خطأ') || q.contains('قراءة')) {
+      return '⚠️ حل مشكلة ملفات .xls القديمة:\n'
+          'افتح الملف في Microsoft Excel ثم احفظه بصيغة Excel Workbook (.xlsx) وأعد استيراده داخل التطبيق.';
+    }
+    return '🤖 أنا مساعد أرجان الذكي!\n'
+        '${getLiveMissingFilesSummary()}\n\n'
+        'اسألني عن: استخراج ملف الأولياء، ربط مسار بـ Edge، أوراق الغياب الأسبوعية، دفتر التنقيط، أو أي بوابة أخرى.';
+  }
+
+  /// سلسلة التبديل التلقائي: المفتاح الخاص -> Gemini -> Groq -> OpenRouter
   static Future<String> generateText(
-    String prompt, {
-    double temperature = 0.3,
-    int maxTokens = 4096,
-    bool jsonMode = false,
-    Uint8List? mediaBytes,
-    String? mediaMimeType,
-  }) async {
+      String prompt, {
+        double temperature = 0.3,
+        int maxTokens = 4096,
+        bool jsonMode = false,
+        Uint8List? mediaBytes,
+        String? mediaMimeType,
+      }) async {
     if (!enabled) {
       throw Exception(
           'الذكاء الاصطناعي السحابي معطّل حالياً من الإدارة المركزية.');
     }
 
-    final keys = geminiKeys;
-    Object? lastError;
     final parts = <Map<String, dynamic>>[
       {'text': prompt},
       if (mediaBytes != null && mediaBytes.isNotEmpty)
@@ -219,58 +689,181 @@ class CloudAiService {
           }
         },
     ];
+    final hasMedia = mediaBytes != null && mediaBytes.isNotEmpty;
+    Object? lastError;
 
-    // 1. تجربة جميع مفاتيح Gemini بالتناوب الصامت
-    if (keys.isNotEmpty) {
-      final startIdx = _currentKeyIndex % keys.length;
-      for (int offset = 0; offset < keys.length; offset++) {
-        final idx = (startIdx + offset) % keys.length;
-        final key = keys[idx];
-        try {
-          final result = await _callGemini(
-            apiKey: key,
-            model: textModel.isNotEmpty ? textModel : 'gemini-2.5-flash',
-            parts: parts,
-            temperature: temperature,
-            maxTokens: maxTokens,
-            jsonMode: jsonMode,
-          );
-          _currentKeyIndex = idx;
-          return result;
-        } on _AiRetryableException catch (e) {
-          lastError = e;
-          _currentKeyIndex = (idx + 1) % keys.length;
-          debugPrint(
-              'CloudAiService Gemini key #$idx rotated (${e.statusCode})');
-          continue;
-        } catch (e) {
-          lastError = e;
-          continue;
+    // 0. الأولوية القصوى: مفتاح المؤسسة الخاص إذا تم إدخاله
+    if (_customSchoolKey.isNotEmpty) {
+      final customProv = detectProviderFromKey(_customSchoolKey);
+      if (customProv == 'gemini') {
+        for (final m in {
+          textModel.isNotEmpty ? textModel : 'gemini-2.5-flash',
+          'gemini-2.5-flash-lite',
+        }) {
+          final slot = 'custom:gemini:$_customSchoolKey:$m';
+          if (_isOnCooldown(slot)) continue;
+          try {
+            return await _callGemini(
+              apiKey: _customSchoolKey,
+              model: m,
+              parts: parts,
+              temperature: temperature,
+              maxTokens: maxTokens,
+              jsonMode: jsonMode,
+            );
+          } on _AiRetryableException catch (e) {
+            lastError = e;
+            _markCooldown(slot, e.retryAfterSeconds);
+          } catch (e) {
+            lastError = e;
+          }
+        }
+      } else if (customProv == 'groq' && !hasMedia) {
+        for (final m in const ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']) {
+          final slot = 'custom:groq:$_customSchoolKey:$m';
+          if (_isOnCooldown(slot)) continue;
+          try {
+            return await _callOpenAiCompatible(
+              endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+              apiKey: _customSchoolKey,
+              model: m,
+              prompt: prompt,
+              imageBytes: null,
+              mimeType: null,
+              temperature: temperature,
+              maxTokens: maxTokens,
+              jsonMode: jsonMode,
+            );
+          } on _AiRetryableException catch (e) {
+            lastError = e;
+            _markCooldown(slot, e.retryAfterSeconds);
+          } catch (e) {
+            lastError = e;
+          }
+        }
+      } else if (customProv == 'openrouter' && !hasMedia) {
+        final slot = 'custom:openrouter:$_customSchoolKey:openrouter/free';
+        if (!_isOnCooldown(slot)) {
+          try {
+            return await _callOpenAiCompatible(
+              endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+              apiKey: _customSchoolKey,
+              model: 'openrouter/free',
+              prompt: prompt,
+              imageBytes: null,
+              mimeType: null,
+              temperature: temperature,
+              maxTokens: maxTokens,
+              jsonMode: jsonMode,
+            );
+          } on _AiRetryableException catch (e) {
+            lastError = e;
+            _markCooldown(slot, e.retryAfterSeconds);
+          } catch (e) {
+            lastError = e;
+          }
         }
       }
     }
 
-    // 2. التحويل التلقائي إلى المزود الاحتياطي (Groq / OpenRouter / OpenAI-compatible)
-    if (fallbackKey.isNotEmpty) {
-      return _callOpenAiCompatible(
-        prompt: prompt,
-        imageBytes: null,
-        mimeType: null,
-        temperature: temperature,
-        maxTokens: maxTokens,
-        jsonMode: jsonMode,
-      );
+    // 1. المستوى الأول: Google Gemini (gemini-2.5-flash ثم gemini-2.5-flash-lite)
+    final gKeys = geminiKeys;
+    if (gKeys.isNotEmpty) {
+      final geminiModels = <String>{
+        textModel.isNotEmpty ? textModel : 'gemini-2.5-flash',
+        'gemini-2.5-flash-lite',
+      }.toList();
+      final startIdx = _currentKeyIndex % gKeys.length;
+      for (final m in geminiModels) {
+        for (int offset = 0; offset < gKeys.length; offset++) {
+          final idx = (startIdx + offset) % gKeys.length;
+          final key = gKeys[idx];
+          final slot = 'gemini:$key:$m';
+          if (_isOnCooldown(slot)) continue;
+          try {
+            final res = await _callGemini(
+              apiKey: key,
+              model: m,
+              parts: parts,
+              temperature: temperature,
+              maxTokens: maxTokens,
+              jsonMode: jsonMode,
+            );
+            _currentKeyIndex = idx;
+            return res;
+          } on _AiRetryableException catch (e) {
+            lastError = e;
+            _markCooldown(slot, e.retryAfterSeconds);
+            _currentKeyIndex = (idx + 1) % gKeys.length;
+          } catch (e) {
+            lastError = e;
+          }
+        }
+      }
     }
 
-    if (keys.isEmpty) {
-      throw Exception(
-        'الذكاء الاصطناعي السحابي بانتظار إضافة مفاتيح التشغيل في Firestore (system_config/ai_settings).',
-      );
+    // 2. المستوى الثاني: Groq (openai/gpt-oss-120b ثم qwen/qwen3.8-27b)
+    if (!hasMedia) {
+      for (final key in groqKeys) {
+        for (final m in const ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']) {
+          final slot = 'groq:$key:$m';
+          if (_isOnCooldown(slot)) continue;
+          try {
+            return await _callOpenAiCompatible(
+              endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+              apiKey: key,
+              model: m,
+              prompt: prompt,
+              imageBytes: null,
+              mimeType: null,
+              temperature: temperature,
+              maxTokens: maxTokens,
+              jsonMode: jsonMode,
+            );
+          } on _AiRetryableException catch (e) {
+            lastError = e;
+            _markCooldown(slot, e.retryAfterSeconds);
+          } catch (e) {
+            lastError = e;
+          }
+        }
+      }
+
+      // 3. المستوى الثالث: OpenRouter (openrouter/free)
+      for (final key in openRouterKeys) {
+        final slot = 'openrouter:$key:openrouter/free';
+        if (_isOnCooldown(slot)) continue;
+        try {
+          return await _callOpenAiCompatible(
+            endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+            apiKey: key,
+            model: 'openrouter/free',
+            prompt: prompt,
+            imageBytes: null,
+            mimeType: null,
+            temperature: temperature,
+            maxTokens: maxTokens,
+            jsonMode: jsonMode,
+          );
+        } on _AiRetryableException catch (e) {
+          lastError = e;
+          _markCooldown(slot, e.retryAfterSeconds);
+        } catch (e) {
+          lastError = e;
+        }
+      }
+    }
+
+    if (gKeys.isEmpty &&
+        groqKeys.isEmpty &&
+        openRouterKeys.isEmpty &&
+        _customSchoolKey.isEmpty) {
+      throw Exception('NO_CLOUD_AI_KEYS');
     }
     throw Exception('تعذر إتمام الطلب عبر الذكاء الاصطناعي حالياً: $lastError');
   }
 
-  /// تحليل صورة (Vision) مع تناوب مفاتيح Gemini ثم المزود الاحتياطي
+  /// تحليل صورة (Vision) مع التبديل التلقائي بين المفاتيح والمنصات
   static Future<String> generateFromVision({
     required String prompt,
     required Uint8List imageBytes,
@@ -285,63 +878,138 @@ class CloudAiService {
     }
 
     final b64Image = base64Encode(imageBytes);
-    final keys = geminiKeys;
+    final visionParts = [
+      {'text': prompt},
+      {
+        'inlineData': {
+          'mimeType': mimeType,
+          'data': b64Image,
+        }
+      }
+    ];
     Object? lastError;
 
-    // 1. تجربة جميع مفاتيح Gemini بالتناوب الصامت
-    if (keys.isNotEmpty) {
-      final startIdx = _currentKeyIndex % keys.length;
-      for (int offset = 0; offset < keys.length; offset++) {
-        final idx = (startIdx + offset) % keys.length;
-        final key = keys[idx];
-        try {
-          final result = await _callGemini(
-            apiKey: key,
-            model: visionModel.isNotEmpty ? visionModel : 'gemini-2.5-flash',
-            parts: [
-              {'text': prompt},
-              {
-                'inlineData': {
-                  'mimeType': mimeType,
-                  'data': b64Image,
-                }
-              }
-            ],
-            temperature: temperature,
-            maxTokens: maxTokens,
-            jsonMode: jsonMode,
-          );
-          _currentKeyIndex = idx;
-          return result;
-        } on _AiRetryableException catch (e) {
-          lastError = e;
-          _currentKeyIndex = (idx + 1) % keys.length;
-          debugPrint(
-              'CloudAiService Gemini Vision key #$idx rotated (${e.statusCode})');
-          continue;
-        } catch (e) {
-          lastError = e;
-          continue;
+    // 0. مفتاح المؤسسة الخاص
+    if (_customSchoolKey.isNotEmpty) {
+      final p = detectProviderFromKey(_customSchoolKey);
+      if (p == 'gemini') {
+        for (final m in {
+          visionModel.isNotEmpty ? visionModel : 'gemini-2.5-flash',
+          'gemini-2.5-flash-lite',
+        }) {
+          final slot = 'custom:vision:gemini:$_customSchoolKey:$m';
+          if (_isOnCooldown(slot)) continue;
+          try {
+            return await _callGemini(
+              apiKey: _customSchoolKey,
+              model: m,
+              parts: visionParts,
+              temperature: temperature,
+              maxTokens: maxTokens,
+              jsonMode: jsonMode,
+            );
+          } on _AiRetryableException catch (e) {
+            lastError = e;
+            _markCooldown(slot, e.retryAfterSeconds);
+          } catch (e) {
+            lastError = e;
+          }
         }
       }
     }
 
-    // 2. التحويل التلقائي إلى المزود الاحتياطي (Groq / OpenRouter)
-    if (fallbackKey.isNotEmpty) {
-      return _callOpenAiCompatible(
-        prompt: prompt,
-        imageBytes: imageBytes,
-        mimeType: mimeType,
-        temperature: temperature,
-        maxTokens: maxTokens,
-        jsonMode: jsonMode,
-      );
+    // 1. Gemini Vision
+    final gKeys = geminiKeys;
+    if (gKeys.isNotEmpty) {
+      final geminiModels = <String>{
+        visionModel.isNotEmpty ? visionModel : 'gemini-2.5-flash',
+        'gemini-2.5-flash-lite',
+      }.toList();
+      final startIdx = _currentKeyIndex % gKeys.length;
+      for (final m in geminiModels) {
+        for (int offset = 0; offset < gKeys.length; offset++) {
+          final idx = (startIdx + offset) % gKeys.length;
+          final key = gKeys[idx];
+          final slot = 'vision:gemini:$key:$m';
+          if (_isOnCooldown(slot)) continue;
+          try {
+            final res = await _callGemini(
+              apiKey: key,
+              model: m,
+              parts: visionParts,
+              temperature: temperature,
+              maxTokens: maxTokens,
+              jsonMode: jsonMode,
+            );
+            _currentKeyIndex = idx;
+            return res;
+          } on _AiRetryableException catch (e) {
+            lastError = e;
+            _markCooldown(slot, e.retryAfterSeconds);
+            _currentKeyIndex = (idx + 1) % gKeys.length;
+          } catch (e) {
+            lastError = e;
+          }
+        }
+      }
     }
 
-    if (keys.isEmpty) {
-      throw Exception(
-        'الذكاء الاصطناعي السحابي بانتظار إضافة مفاتيح التشغيل في Firestore (system_config/ai_settings).',
-      );
+    // 2. Groq Vision (llama-4-scout أو المزود الاحتياطي)
+    for (final key in groqKeys) {
+      final m = (fallbackProvider == 'groq' && fallbackModel.isNotEmpty)
+          ? fallbackModel
+          : 'meta-llama/llama-4-scout-17b-16e-instruct';
+      final slot = 'vision:groq:$key:$m';
+      if (_isOnCooldown(slot)) continue;
+      try {
+        return await _callOpenAiCompatible(
+          endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+          apiKey: key,
+          model: m,
+          prompt: prompt,
+          imageBytes: imageBytes,
+          mimeType: mimeType,
+          temperature: temperature,
+          maxTokens: maxTokens,
+          jsonMode: jsonMode,
+        );
+      } on _AiRetryableException catch (e) {
+        lastError = e;
+        _markCooldown(slot, e.retryAfterSeconds);
+      } catch (e) {
+        lastError = e;
+      }
+    }
+
+    // 3. OpenRouter
+    for (final key in openRouterKeys) {
+      final slot = 'vision:openrouter:$key:openrouter/free';
+      if (_isOnCooldown(slot)) continue;
+      try {
+        return await _callOpenAiCompatible(
+          endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+          apiKey: key,
+          model: 'openrouter/free',
+          prompt: prompt,
+          imageBytes: imageBytes,
+          mimeType: mimeType,
+          temperature: temperature,
+          maxTokens: maxTokens,
+          jsonMode: jsonMode,
+        );
+      } on _AiRetryableException catch (e) {
+        lastError = e;
+        _markCooldown(slot, e.retryAfterSeconds);
+      } catch (e) {
+        lastError = e;
+      }
+    }
+
+    if (gKeys.isEmpty &&
+        groqKeys.isEmpty &&
+        openRouterKeys.isEmpty &&
+        _customSchoolKey.isEmpty) {
+      throw Exception('NO_CLOUD_AI_KEYS');
     }
     throw Exception(
         'تعذر تحليل الصورة عبر الذكاء الاصطناعي حالياً: $lastError');
@@ -365,15 +1033,15 @@ class CloudAiService {
     };
     final resp = await http
         .post(
-          uri,
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({
-            'contents': [
-              {'parts': parts}
-            ],
-            'generationConfig': generationConfig,
-          }),
-        )
+      uri,
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'contents': [
+          {'parts': parts}
+        ],
+        'generationConfig': generationConfig,
+      }),
+    )
         .timeout(const Duration(seconds: 60));
 
     if (resp.statusCode == 404 && model != 'gemini-2.0-flash') {
@@ -400,7 +1068,9 @@ class CloudAiService {
         resp.statusCode == 403 ||
         resp.statusCode == 503 ||
         resp.statusCode == 500) {
-      throw _AiRetryableException(resp.statusCode, resp.body);
+      final retryHdr = int.tryParse(resp.headers['retry-after'] ?? '') ?? 60;
+      throw _AiRetryableException(resp.statusCode, resp.body,
+          retryAfterSeconds: retryHdr);
     }
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
       throw Exception('Gemini HTTP ${resp.statusCode}: ${resp.body}');
@@ -412,7 +1082,7 @@ class CloudAiService {
       final partsOut = candidates[0]?['content']?['parts'];
       if (partsOut is List && partsOut.isNotEmpty) {
         final txt =
-            partsOut.map((p) => (p['text'] ?? '').toString()).join('\n').trim();
+        partsOut.map((p) => (p['text'] ?? '').toString()).join('\n').trim();
         if (txt.isNotEmpty) return txt;
       }
     }
@@ -420,6 +1090,9 @@ class CloudAiService {
   }
 
   static Future<String> _callOpenAiCompatible({
+    required String endpoint,
+    required String apiKey,
+    required String model,
     required String prompt,
     required Uint8List? imageBytes,
     required String? mimeType,
@@ -427,27 +1100,21 @@ class CloudAiService {
     required int maxTokens,
     required bool jsonMode,
   }) async {
-    final endpoint = fallbackProvider == 'openrouter'
-        ? 'https://openrouter.ai/api/v1/chat/completions'
-        : 'https://api.groq.com/openai/v1/chat/completions';
-
     final dynamic userContent = imageBytes == null
         ? prompt
         : [
-            {'type': 'text', 'text': prompt},
-            {
-              'type': 'image_url',
-              'image_url': {
-                'url':
-                    'data:${mimeType ?? 'image/jpeg'};base64,${base64Encode(imageBytes)}',
-              },
-            },
-          ];
+      {'type': 'text', 'text': prompt},
+      {
+        'type': 'image_url',
+        'image_url': {
+          'url':
+          'data:${mimeType ?? 'image/jpeg'};base64,${base64Encode(imageBytes)}',
+        },
+      },
+    ];
 
     final body = <String, dynamic>{
-      'model': fallbackModel.isNotEmpty
-          ? fallbackModel
-          : 'meta-llama/llama-4-scout-17b-16e-instruct',
+      'model': model,
       'messages': [
         {'role': 'user', 'content': userContent}
       ],
@@ -458,18 +1125,25 @@ class CloudAiService {
 
     final resp = await http
         .post(
-          Uri.parse(endpoint),
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': 'Bearer $fallbackKey',
-          },
-          body: jsonEncode(body),
-        )
+      Uri.parse(endpoint),
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer $apiKey',
+      },
+      body: jsonEncode(body),
+    )
         .timeout(const Duration(seconds: 60));
 
+    if (resp.statusCode == 429 ||
+        resp.statusCode == 403 ||
+        resp.statusCode == 503 ||
+        resp.statusCode == 500) {
+      final retryHdr = int.tryParse(resp.headers['retry-after'] ?? '') ?? 60;
+      throw _AiRetryableException(resp.statusCode, resp.body,
+          retryAfterSeconds: retryHdr);
+    }
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
-      throw Exception(
-          'Fallback ($fallbackProvider) HTTP ${resp.statusCode}: ${resp.body}');
+      throw Exception('HTTP ${resp.statusCode}: ${resp.body}');
     }
     final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
     final choices = decoded['choices'];
@@ -511,10 +1185,13 @@ class CloudAiStatus {
 class _AiRetryableException implements Exception {
   final int statusCode;
   final String body;
-  _AiRetryableException(this.statusCode, this.body);
+  final int retryAfterSeconds;
+  _AiRetryableException(this.statusCode, this.body,
+      {this.retryAfterSeconds = 60});
   @override
   String toString() => 'HTTP $statusCode';
 }
+
 
 // --- school_logos_service.dart ---
 class SchoolLogosService {
@@ -1349,7 +2026,7 @@ class ThemeModeService {
 
 // --- update_checker_service.dart ---
 class UpdateCheckerService {
-  static const String currentVersion = '2.0.6';
+  static const String currentVersion = '2.0.7';
 
   static Future<void> checkForUpdate(BuildContext context) async {
     try {
@@ -2252,7 +2929,7 @@ class ScalableSchoolCloudService {
 class GitHubInAppUpdater {
   static const String repoOwner = 'elmehdiarjan-beep';
   static const String repoName = 'arjan_app';
-  static const String currentVersion = '2.0.6'; // رقم النسخة الحالية
+  static const String currentVersion = '2.0.7'; // رقم النسخة الحالية
 
   static Future<void> checkAndInstallUpdate(BuildContext context,
       {bool silentIfLatest = false}) async {
@@ -3527,10 +4204,28 @@ class WeeklyAbsenceBridgeService {
     String dob = (st['birth_date'] ?? st['dob'] ?? st['date_naissance'] ?? '')
         .toString()
         .trim();
-    if (dob.length >= 10) dob = dob.substring(0, 10);
-    if (dob.contains('-') && dob.length == 10) {
-      final p = dob.split('-');
-      if (p[0].length == 4) dob = '${p[2]}/${p[1]}/${p[0]}';
+    if (dob.isNotEmpty) {
+      final numDob = double.tryParse(dob.replaceAll(',', '.'));
+      if (numDob != null && numDob >= 15000 && numDob <= 65000) {
+        final dt = DateTime(1899, 12, 30).add(Duration(days: numDob.round()));
+        dob =
+        '${dt.day.toString().padLeft(2, '0')}/${dt.month.toString().padLeft(2, '0')}/${dt.year}';
+      } else {
+        dob = dob.split(RegExp(r'[T\s]+')).first.trim();
+        final ymd =
+        RegExp(r'^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$').firstMatch(dob);
+        if (ymd != null) {
+          dob =
+          '${ymd.group(3)!.padLeft(2, '0')}/${ymd.group(2)!.padLeft(2, '0')}/${ymd.group(1)}';
+        } else {
+          final dmy =
+          RegExp(r'^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$').firstMatch(dob);
+          if (dmy != null) {
+            dob =
+            '${dmy.group(1)!.padLeft(2, '0')}/${dmy.group(2)!.padLeft(2, '0')}/${dmy.group(3)}';
+          }
+        }
+      }
     }
 
     final Map<String, String> tInfo = globalTuteursDb[massar] ?? {};
@@ -3922,13 +4617,16 @@ class WeeklyAbsenceBridgeService {
           }
         }
 
+        final bool hasSuspendedInClass = clsStuds.any((s) =>
+            suspendedSet.contains((s['name'] ?? '').toString().trim().toLowerCase()));
         int maxLen = 10;
         for (final s in clsStuds) {
           final l = (s['name'] ?? '').toString().length;
           if (l > maxLen) maxLen = l;
         }
         final double nameColW = (maxLen * 3.8).clamp(85.0, 145.0);
-        final double rowH = (405.0 / (rowsList.length + 4)).clamp(8.0, 13.0);
+        final double availH = hasSuspendedInClass ? 415.0 : 455.0;
+        final double rowH = (availH / (rowsList.length + 3)).clamp(8.5, 18.0);
 
         // بناء أعمدة الجدول من اليمين إلى اليسار ثم قلبها لتظهر RTL داخل pw.Table
         final List<double> rtlWidths = [15.0, nameColW];
@@ -4242,26 +4940,28 @@ class WeeklyAbsenceBridgeService {
                     pw.TableRow(children: adminRtl.reversed.toList()),
                   ],
                 ),
-                pw.SizedBox(height: 3),
-                pw.Container(
-                  width: double.infinity,
-                  padding: const pw.EdgeInsets.only(top: 2),
-                  decoration: const pw.BoxDecoration(
-                    border: pw.Border(
-                        top: pw.BorderSide(
-                            color: PdfColors.grey700, width: 0.6)),
-                  ),
-                  child: pw.Text(
-                    'ملاحظة هامة: التلاميذ المشار إليهم أعلاه، موضوع مسطرة تتبع إداري وتربوي جارية (مواظبة / سلوك / تسوية وضعية)؛ يُمنع السماح لهم بولوج القسم إلا بعد الإدلاء ببطاقة الدخول المؤشر عليها من الإدارة. كما نُذكّر بأن جميع التقارير وساعات التغيب والملاحظات المسجلة تُضمَّن رسمياً وبصفة دائمة في الملف المدرسي للتلميذ، وتُحال على مجلس القسم لترتيب كافة الآثار التربوية والتقويمية والتأديبية الجاري بها العمل طبقاً للنظام الداخلي والمذكرات الوزارية المنظمة.',
-                    style: pw.TextStyle(
-                      fontSize: rowsList.length <= 28
-                          ? 6.4
-                          : (rowsList.length <= 36 ? 5.8 : 5.2),
-                      fontWeight: pw.FontWeight.bold,
+                if (hasSuspendedInClass) ...[
+                  pw.SizedBox(height: 3),
+                  pw.Container(
+                    width: double.infinity,
+                    padding: const pw.EdgeInsets.only(top: 2),
+                    decoration: const pw.BoxDecoration(
+                      border: pw.Border(
+                          top: pw.BorderSide(
+                              color: PdfColors.grey700, width: 0.6)),
                     ),
-                    textAlign: pw.TextAlign.justify,
+                    child: pw.Text(
+                      'ملاحظة هامة: التلاميذ المشار إليهم أعلاه، موضوع مسطرة تتبع إداري وتربوي جارية (مواظبة / سلوك / تسوية وضعية)؛ يُمنع السماح لهم بولوج القسم إلا بعد الإدلاء ببطاقة الدخول المؤشر عليها من الإدارة. كما نُذكّر بأن جميع التقارير وساعات التغيب والملاحظات المسجلة تُضمَّن رسمياً وبصفة دائمة في الملف المدرسي للتلميذ، وتُحال على مجلس القسم لترتيب كافة الآثار التربوية والتقويمية والتأديبية الجاري بها العمل طبقاً للنظام الداخلي والمذكرات الوزارية المنظمة.',
+                      style: pw.TextStyle(
+                        fontSize: rowsList.length <= 28
+                            ? 6.4
+                            : (rowsList.length <= 36 ? 5.8 : 5.2),
+                        fontWeight: pw.FontWeight.bold,
+                      ),
+                      textAlign: pw.TextAlign.justify,
+                    ),
                   ),
-                ),
+                ],
               ],
             ),
           ),
@@ -6613,47 +7313,47 @@ class WeeklyAbsenceBridgeService {
         final int stCount = stList.length;
 
         final double fSize = stCount <= 20
-            ? 10.5
+            ? 10.2
             : (stCount <= 26
-                ? 9.8
-                : (stCount <= 32
-                    ? 9.2
-                    : (stCount <= 36 ? 8.6 : (stCount <= 40 ? 7.9 : 7.0))));
+            ? 9.6
+            : (stCount <= 32
+            ? 9.0
+            : (stCount <= 36 ? 8.4 : (stCount <= 40 ? 7.8 : 7.0))));
         final int effRows = stCount > 0 ? stCount : 25;
-        final double rowH = (495 / effRows).clamp(11.0, 22.0).toDouble();
+        final double rowH = (465 / effRows).clamp(10.0, 20.5).toDouble();
 
         int maxNameLen = 16;
         for (final s in stList) {
           final l = (s['name'] ?? '').toString().length;
           if (l > maxNameLen) maxNameLen = l;
         }
-        final double retW = fSize >= 9.8 ? 24 : 21;
+        final double retW = 24.0;
         final double nameW =
-            (14 + maxNameLen * fSize * 0.44).clamp(95.0, 155.0);
-        final double colW = 33.5; // ~1.2cm
-        final double totW = 37.0; // ~1.3cm
+        (16 + maxNameLen * fSize * 0.44).clamp(105.0, 155.0);
+        final double actColW = 43.0; // عرض متساوٍ وموسّع للأنشطة المندمجة
+        final double actTotW = 46.0; // عرض موسّع لخانة نقطة الأنشطة
+        final double examColW = 34.0;
+        final double avgTotW = 43.0;
         final double usedW = retW +
             nameW +
-            (hasAct ? (colW * 5 + totW) : 0) +
-            (colW * numExams) +
-            totW;
-        final double notesW = (819 - usedW).clamp(65.0, 420.0);
+            (hasAct ? (actColW * 5 + actTotW) : 0) +
+            (examColW * numExams) +
+            avgTotW;
+        final double notesW = (819 - usedW).clamp(60.0, 420.0);
 
-        final Map<int, pw.TableColumnWidth> colWidths = {};
-        int ci = 0;
-        colWidths[ci++] = pw.FixedColumnWidth(retW);
-        colWidths[ci++] = pw.FixedColumnWidth(nameW);
-        if (hasAct) {
-          for (int k = 0; k < 5; k++) {
-            colWidths[ci++] = pw.FixedColumnWidth(colW);
-          }
-          colWidths[ci++] = pw.FixedColumnWidth(totW);
-        }
-        for (int k = 0; k < numExams; k++) {
-          colWidths[ci++] = pw.FixedColumnWidth(colW);
-        }
-        colWidths[ci++] = pw.FixedColumnWidth(totW);
-        colWidths[ci++] = pw.FixedColumnWidth(notesW);
+        final List<double> rtlColWidths = [
+          retW,
+          nameW,
+          if (hasAct) ...[actColW, actColW, actColW, actColW, actColW, actTotW],
+          ...List.filled(numExams, examColW),
+          avgTotW,
+          notesW,
+        ];
+        final List<double> ltrWidths = rtlColWidths.reversed.toList();
+        final Map<int, pw.TableColumnWidth> colWidths = {
+          for (int k = 0; k < ltrWidths.length; k++)
+            k: pw.FixedColumnWidth(ltrWidths[k]),
+        };
 
 // بناء صفوف الرأسين بدون دمج معقد داخل Table (يدعم العناوين المجمعة بدقة في dart_pdf)
         pw.Widget hdrCell(String text,
@@ -6690,14 +7390,12 @@ class WeeklyAbsenceBridgeService {
 // الترويسة العلوية 6 أعمدة بدون حدود
                 pw.Row(
                   children: [
-                    pw.SizedBox(
-                        width: 68,
+                    pw.Expanded(
                         child: pw.Text('ورقة التنقيط :',
                             style: pw.TextStyle(
                                 fontSize: 9.2,
                                 fontWeight: pw.FontWeight.bold))),
-                    pw.SizedBox(
-                        width: 96,
+                    pw.Expanded(
                         child: pw.Row(children: [
                           pw.Text('القسم : ',
                               style: pw.TextStyle(
@@ -6708,42 +7406,37 @@ class WeeklyAbsenceBridgeService {
                                   fontSize: 9.2,
                                   fontWeight: pw.FontWeight.bold))
                         ])),
-                    pw.SizedBox(
-                        width: 82,
+                    pw.Expanded(
                         child: pw.Text('الدورة : $sess',
                             style: pw.TextStyle(
                                 fontSize: 9.2,
                                 fontWeight: pw.FontWeight.bold))),
                     pw.Expanded(
-                        flex: 3,
                         child: pw.Text('الأستاذ(ة) : $tName',
                             style: pw.TextStyle(
                                 fontSize: 9.2,
                                 fontWeight: pw.FontWeight.bold))),
                     pw.Expanded(
-                        flex: 2,
                         child: pw.Text('المادة : $subj',
                             style: pw.TextStyle(
                                 fontSize: 9.2,
                                 fontWeight: pw.FontWeight.bold))),
-                    pw.SizedBox(
-                        width: 98,
+                    pw.Expanded(
                         child: pw.Row(
                             mainAxisAlignment: pw.MainAxisAlignment.end,
                             children: [
-                              pw.Text('السنة : ',
+                              pw.Text('الموسم الدراسي : ',
                                   style: pw.TextStyle(
-                                      fontSize: 9.2,
+                                      fontSize: 9.0,
                                       fontWeight: pw.FontWeight.bold)),
                               _pdfLtr(yr,
                                   style: pw.TextStyle(
-                                      fontSize: 9.2,
+                                      fontSize: 9.0,
                                       fontWeight: pw.FontWeight.bold))
                             ])),
                   ],
                 ),
                 pw.SizedBox(height: 3),
-// سطر الرأس المزدوج
                 pw.Row(
                   children: [
                     hdrCell('رت', width: retW, height: 34),
@@ -6751,60 +7444,59 @@ class WeeklyAbsenceBridgeService {
                     if (hasAct) ...[
                       pw.Column(children: [
                         hdrCell('الأنشطة المندمجة',
-                            width: colW * 5, height: 17, gray: false),
+                            width: actColW * 5, height: 17, gray: false),
                         pw.Row(
                             children: [
-                          'المشاركة',
-                          'الغياب',
-                          'التحضير',
-                          'السلوك',
-                          'التحفيز'
-                        ]
+                              'المشاركة',
+                              'الغياب',
+                              'التحضير',
+                              'السلوك',
+                              'التحفيز'
+                            ]
                                 .map((lbl) => hdrCell(lbl,
-                                    width: colW,
-                                    height: 17,
-                                    gray: false,
-                                    fs: (fSize - 1.2).clamp(6.0, 9.0)))
+                                width: actColW,
+                                height: 17,
+                                gray: false,
+                                fs: (fSize - 1.5).clamp(6.0, 8.2)))
                                 .toList()),
                       ]),
                       hdrCell('نقطة\nالأنشطة',
-                          width: totW,
+                          width: actTotW,
                           height: 34,
-                          fs: (fSize - 0.8).clamp(6.5, 9.5)),
+                          fs: (fSize - 1.2).clamp(6.2, 8.8)),
                     ],
                     pw.Column(children: [
                       hdrCell('الفروض',
-                          width: colW * numExams, height: 17, gray: false),
+                          width: examColW * numExams, height: 17, gray: false),
                       pw.Row(
                           children: List.generate(
                               numExams,
-                              (i) => hdrCell('ف ${i + 1}',
-                                  width: colW, height: 17, gray: false))),
+                                  (i) => hdrCell('ف ${i + 1}',
+                                  width: examColW, height: 17, gray: false))),
                     ]),
                     hdrCell('معدل\nالدورة',
-                        width: totW,
+                        width: avgTotW,
                         height: 34,
-                        fs: (fSize - 0.8).clamp(6.5, 9.5)),
+                        fs: (fSize - 1.0).clamp(6.5, 9.0)),
                     hdrCell('ملاحظات', width: notesW, height: 34),
                   ],
                 ),
-// جسم الجدول
                 pw.Table(
                   border:
-                      pw.TableBorder.all(color: PdfColors.black, width: 0.7),
+                  pw.TableBorder.all(color: PdfColors.black, width: 0.7),
                   columnWidths: colWidths,
                   children: List.generate(rowsData.length, (i) {
                     final st = Map<String, dynamic>.from(rowsData[i] as Map);
                     final scores = (st['scores'] as List?)
-                            ?.map((e) => e.toString())
-                            .toList() ??
+                        ?.map((e) => e.toString())
+                        .toList() ??
                         [];
                     final filledScoresCount =
                         scores.where((x) => x.trim().isNotEmpty).length;
                     final avgStr = filledScoresCount > 1
                         ? (st['avg'] ?? '').toString()
                         : '';
-                    return pw.TableRow(children: [
+                    final rtlCells = <pw.Widget>[
                       pw.Container(
                           height: rowH,
                           alignment: pw.Alignment.center,
@@ -6820,7 +7512,7 @@ class WeeklyAbsenceBridgeService {
                         ...List.generate(6, (_) => pw.SizedBox(height: rowH)),
                       ...List.generate(
                           numExams,
-                          (e) => pw.Container(
+                              (e) => pw.Container(
                               height: rowH,
                               alignment: pw.Alignment.center,
                               child: _pdfLtr(e < scores.length ? scores[e] : '',
@@ -6835,8 +7527,21 @@ class WeeklyAbsenceBridgeService {
                                   fontSize: fSize,
                                   fontWeight: pw.FontWeight.bold))),
                       pw.SizedBox(height: rowH),
-                    ]);
+                    ];
+                    return pw.TableRow(children: rtlCells.reversed.toList());
                   }),
+                ),
+                pw.SizedBox(height: 8),
+                pw.Row(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  children: [
+                    pw.Text('اسم وتوقيع الأستاذ(ة):',
+                        style: pw.TextStyle(
+                            fontSize: 10.5, fontWeight: pw.FontWeight.bold)),
+                    pw.Text('خاتم وتوقيع الحارس العام:',
+                        style: pw.TextStyle(
+                            fontSize: 10.5, fontWeight: pw.FontWeight.bold)),
+                  ],
                 ),
               ],
             ),
@@ -7241,11 +7946,15 @@ class WeeklyAbsenceBridgeService {
                 pw.Spacer(),
                 pw.Container(
                   width: double.infinity,
-                  height: 120,
+                  height: 150,
                   padding: const pw.EdgeInsets.all(8),
-                  decoration: pw.BoxDecoration(
-                      border:
-                          pw.Border.all(color: PdfColors.black, width: 1.2)),
+                  decoration: const pw.BoxDecoration(
+                    border: pw.Border(
+                      top: pw.BorderSide(color: PdfColors.black, width: 1.3),
+                      left: pw.BorderSide(color: PdfColors.black, width: 1.3),
+                      right: pw.BorderSide(color: PdfColors.black, width: 1.3),
+                    ),
+                  ),
                   child: pw.Text(
                       'إطار خاص بمصلحة المستعجلات / الطبيب المعالج (مآل الحالة):',
                       style: pw.TextStyle(

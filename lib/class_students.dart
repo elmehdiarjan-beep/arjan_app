@@ -2824,21 +2824,38 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
             _regionInfo = cloudRegion;
           }
 
-          if (data['tuteurs_db'] != null) {
+          if (data['tuteurs_db'] != null && _globalTuteurDatabase.isEmpty) {
             _globalTuteurDatabase =
-                Map<String, dynamic>.from(data['tuteurs_db']);
+            Map<String, dynamic>.from(data['tuteurs_db']);
             if (_globalTuteurDatabase.isNotEmpty) {
               _tuteurStatus =
-                  '✅ الأولياء (${_globalTuteurDatabase.length} سجل)';
+              '✅ الأولياء (${_globalTuteurDatabase.length} سجل)';
             }
           }
-          if (data['students_db'] != null) {
+          if (data['students_db'] != null && _allStudentsData.isEmpty) {
             _allStudentsData = List<dynamic>.from(data['students_db']);
             if (_searchController.text.trim().isEmpty) {
               _searchResults = List<dynamic>.from(_allStudentsData);
             }
             if (_allStudentsData.isNotEmpty) {
               _eleveStatus = '✅ التلاميذ (${_allStudentsData.length})';
+            }
+          }
+          if (data['pending_massar'] is List &&
+              (data['pending_massar'] as List).isNotEmpty) {
+            for (final item in (data['pending_massar'] as List)) {
+              if (item is Map) {
+                final cUp =
+                (item['code'] ?? '').toString().trim().toUpperCase();
+                final exists = globalPendingMassarEdits.any((x) =>
+                x is Map &&
+                    (x['code'] ?? '').toString().trim().toUpperCase() == cUp &&
+                    cUp.isNotEmpty);
+                if (!exists) {
+                  globalPendingMassarEdits
+                      .add(Map<String, dynamic>.from(item));
+                }
+              }
             }
           }
           if (data['student_logs'] != null) {
@@ -2907,14 +2924,24 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
             prefs.getString('city_name') ??
             '';
 
+    final String effectivePhoneKey =
+    _adminPhone.isNotEmpty ? _adminPhone : 'ADMIN';
     String? localTuteursDb =
-        prefs.getString('saved_tuteurs_db_${_schoolCode}_$_adminPhone');
+        prefs.getString('saved_tuteurs_db_${_schoolCode}_$effectivePhoneKey') ??
+            prefs.getString('saved_tuteurs_db_${_schoolCode}_ADMIN') ??
+            prefs.getString('saved_tuteurs_db_${_schoolCode}_');
     String? localStudentsDb =
-        prefs.getString('saved_students_db_${_schoolCode}_$_adminPhone');
+        prefs.getString('saved_students_db_${_schoolCode}_$effectivePhoneKey') ??
+            prefs.getString('saved_students_db_${_schoolCode}_ADMIN') ??
+            prefs.getString('saved_students_db_${_schoolCode}_');
     String? localStudentLogs =
-        prefs.getString('saved_student_logs_${_schoolCode}_$_adminPhone');
+        prefs.getString('saved_student_logs_${_schoolCode}_$effectivePhoneKey') ??
+            prefs.getString('saved_student_logs_${_schoolCode}_');
     String? localPendingMassar =
-        prefs.getString('saved_pending_massar_${_schoolCode}_$_adminPhone');
+        prefs.getString('saved_pending_massar_${_schoolCode}_$effectivePhoneKey') ??
+            prefs.getString('saved_pending_massar_${_schoolCode}_ADMIN') ??
+            prefs.getString('saved_pending_massar_$_schoolCode') ??
+            prefs.getString('backup_pending_massar_$_schoolCode');
 
     if (mounted) {
       setState(() {
@@ -2999,9 +3026,22 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
           }
 
           if (data.containsKey('pending_massar') &&
-              data['pending_massar'] is List) {
-            globalPendingMassarEdits =
-                List<dynamic>.from(data['pending_massar']);
+              data['pending_massar'] is List &&
+              (data['pending_massar'] as List).isNotEmpty) {
+            for (final item in (data['pending_massar'] as List)) {
+              if (item is Map) {
+                final cUp =
+                (item['code'] ?? '').toString().trim().toUpperCase();
+                final exists = globalPendingMassarEdits.any((x) =>
+                x is Map &&
+                    (x['code'] ?? '').toString().trim().toUpperCase() == cUp &&
+                    cUp.isNotEmpty);
+                if (!exists) {
+                  globalPendingMassarEdits
+                      .add(Map<String, dynamic>.from(item));
+                }
+              }
+            }
           }
 
           final tt = List<dynamic>.from(cloudBase['timetable'] ?? []);
@@ -3011,7 +3051,74 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
           if (tr.isNotEmpty) globalProfsRows = tr;
         });
       }
+      if (_schoolCode.isNotEmpty && _schoolCode != 'XYZ') {
+        try {
+          final pendingDoc = await FirebaseFirestore.instance
+              .collection('schools')
+              .doc(_schoolCode)
+              .collection('archive')
+              .doc('pending_massar')
+              .get();
+          if (pendingDoc.exists &&
+              pendingDoc.data()?['items'] is List &&
+              (pendingDoc.data()!['items'] as List).isNotEmpty) {
+            for (final item in (pendingDoc.data()!['items'] as List)) {
+              if (item is Map) {
+                final cUp =
+                (item['code'] ?? '').toString().trim().toUpperCase();
+                final exists = globalPendingMassarEdits.any((x) =>
+                x is Map &&
+                    (x['code'] ?? '').toString().trim().toUpperCase() == cUp &&
+                    cUp.isNotEmpty);
+                if (!exists) {
+                  globalPendingMassarEdits
+                      .add(Map<String, dynamic>.from(item));
+                }
+              }
+            }
+            final enc = jsonEncode(globalPendingMassarEdits);
+            await prefs.setString(
+                'saved_pending_massar_${_schoolCode}_$effectivePhoneKey', enc);
+            await prefs.setString('saved_pending_massar_$_schoolCode', enc);
+            await prefs.setString('backup_pending_massar_$_schoolCode', enc);
+          }
+        } catch (_) {}
 
+        try {
+          final editsSnap = await FirebaseFirestore.instance
+              .collection('schools')
+              .doc(_schoolCode)
+              .collection('phone_edits')
+              .get();
+          for (final d in editsSnap.docs) {
+            final ed = d.data();
+            final eCode =
+            (ed['code'] ?? d.id).toString().trim().toUpperCase();
+            if (eCode.isEmpty) continue;
+            final idx = _allStudentsData.indexWhere((s) =>
+            s is Map &&
+                (s['code'] ?? '').toString().trim().toUpperCase() == eCode);
+            if (idx != -1) {
+              final st =
+              Map<String, dynamic>.from(_allStudentsData[idx] as Map);
+              if (ed['tuteur_phone'] != null) {
+                st['tuteur_phone'] = ed['tuteur_phone'];
+              }
+              if (ed['father_phone'] != null) {
+                st['father_phone'] = ed['father_phone'];
+              }
+              if (ed['mother_phone'] != null) {
+                st['mother_phone'] = ed['mother_phone'];
+              }
+              _allStudentsData[idx] = st;
+            }
+          }
+          globalStudentsData = _allStudentsData;
+          if (_searchController.text.trim().isEmpty) {
+            _searchResults = List<dynamic>.from(_allStudentsData);
+          }
+        } catch (_) {}
+      }
       // استرجاع ودمج جميع الإشعارات السابقة والجديدة من كل المصادر المحلية والسحابية
       final recoveredLogs =
           await ScalableSchoolCloudService.restoreAndMergeAllStudentLogs(

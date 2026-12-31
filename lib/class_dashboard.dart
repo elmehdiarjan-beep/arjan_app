@@ -113,10 +113,21 @@ class _DashboardPageState extends State<DashboardPage> {
       } catch (_) {}
     }
     String? monthlyAbsJson =
-        prefs.getString('saved_monthly_absence_data_$storageKey');
+    prefs.getString('saved_monthly_absence_data_$storageKey');
     if (monthlyAbsJson != null) {
       try {
         globalMonthlyAbsenceRows = jsonDecode(monthlyAbsJson);
+      } catch (_) {}
+    }
+    String? localPendingJson =
+        prefs.getString('saved_pending_massar_$storageKey') ??
+            prefs.getString('saved_pending_massar_${schoolCode}_') ??
+            prefs.getString('saved_pending_massar_$schoolCode') ??
+            prefs.getString('backup_pending_massar_$schoolCode');
+    if (localPendingJson != null && localPendingJson.isNotEmpty) {
+      try {
+        globalPendingMassarEdits =
+        List<dynamic>.from(jsonDecode(localPendingJson));
       } catch (_) {}
     }
     DocumentPrewarmService.schedulePrewarm();
@@ -165,6 +176,55 @@ class _DashboardPageState extends State<DashboardPage> {
             await prefs.setString('saved_monthly_absence_data_$storageKey',
                 jsonEncode(globalMonthlyAbsenceRows));
           }
+        }
+        if (schoolCode != 'XYZ') {
+          try {
+            final pendingDoc = await FirebaseFirestore.instance
+                .collection('schools')
+                .doc(schoolCode)
+                .collection('archive')
+                .doc('pending_massar')
+                .get();
+            if (pendingDoc.exists &&
+                pendingDoc.data()?['items'] is List &&
+                (pendingDoc.data()!['items'] as List).isNotEmpty) {
+              globalPendingMassarEdits =
+              List<dynamic>.from(pendingDoc.data()!['items']);
+              final enc = jsonEncode(globalPendingMassarEdits);
+              await prefs.setString('saved_pending_massar_$storageKey', enc);
+              await prefs.setString('saved_pending_massar_$schoolCode', enc);
+              await prefs.setString('backup_pending_massar_$schoolCode', enc);
+            }
+          } catch (_) {}
+          try {
+            final editsSnap = await FirebaseFirestore.instance
+                .collection('schools')
+                .doc(schoolCode)
+                .collection('phone_edits')
+                .get();
+            for (final d in editsSnap.docs) {
+              final ed = d.data();
+              final eCode = (ed['code'] ?? d.id).toString().trim().toUpperCase();
+              if (eCode.isEmpty) continue;
+              final idx = globalStudentsData.indexWhere((s) =>
+              s is Map &&
+                  (s['code'] ?? '').toString().trim().toUpperCase() == eCode);
+              if (idx != -1) {
+                final st =
+                Map<String, dynamic>.from(globalStudentsData[idx] as Map);
+                if (ed['tuteur_phone'] != null) {
+                  st['tuteur_phone'] = ed['tuteur_phone'];
+                }
+                if (ed['father_phone'] != null) {
+                  st['father_phone'] = ed['father_phone'];
+                }
+                if (ed['mother_phone'] != null) {
+                  st['mother_phone'] = ed['mother_phone'];
+                }
+                globalStudentsData[idx] = st;
+              }
+            }
+          } catch (_) {}
         }
       } catch (_) {}
     }

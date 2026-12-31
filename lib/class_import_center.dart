@@ -557,16 +557,22 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
   }
 
   // 🟢 4. نافذة تعديل الأرقام الثلاثة (الوصي، الأب، الأم) وتسجيلها فالمعلقة
-  void _showThreePhonesEditDialog(Map<String, dynamic> student) {
+  void _showThreePhonesEditDialog(Map<dynamic, dynamic> rawStudent) {
+    final student = Map<String, dynamic>.from(rawStudent);
     String code =
-        (student['code'] ?? student['massar'] ?? '').toString().trim();
+    (student['code'] ?? student['massar'] ?? student['cne'] ?? '')
+        .toString()
+        .trim();
     String tuteurPhone = globalTuteursDb[code]?['tuteur_phone'] ??
+        globalTuteursDb[code.toUpperCase()]?['tuteur_phone'] ??
         student['tuteur_phone'] ??
         'غير متوفر';
     String fatherPhone = globalTuteursDb[code]?['father_phone'] ??
+        globalTuteursDb[code.toUpperCase()]?['father_phone'] ??
         student['father_phone'] ??
         'غير متوفر';
     String motherPhone = globalTuteursDb[code]?['mother_phone'] ??
+        globalTuteursDb[code.toUpperCase()]?['mother_phone'] ??
         student['mother_phone'] ??
         'غير متوفر';
 
@@ -718,18 +724,32 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
                   final String storageKey = '${schoolCode}_$adminPhone';
 
                   // 1️⃣ تحديث البيانات محلياً في الذاكرة فوراً
-                  final int mainIndex = globalStudentsData.indexWhere(
+                  int mainIndex = globalStudentsData.indexWhere(
                         (s) =>
-                    (s['code'] ?? s['massar'] ?? s['cne'] ?? '')
-                        .toString()
-                        .trim()
-                        .toUpperCase() ==
-                        codeUpper,
+                    s is Map &&
+                        (s['code'] ?? s['massar'] ?? s['cne'] ?? '')
+                            .toString()
+                            .trim()
+                            .toUpperCase() ==
+                            codeUpper &&
+                        codeUpper.isNotEmpty,
                   );
+                  if (mainIndex == -1) {
+                    final stName = (student['name'] ?? '').toString().trim();
+                    mainIndex = globalStudentsData.indexWhere(
+                          (s) =>
+                      s is Map &&
+                          (s['name'] ?? '').toString().trim() == stName &&
+                          stName.isNotEmpty,
+                    );
+                  }
                   if (mainIndex != -1) {
-                    globalStudentsData[mainIndex]['tuteur_phone'] = finalTuteur;
-                    globalStudentsData[mainIndex]['father_phone'] = finalFather;
-                    globalStudentsData[mainIndex]['mother_phone'] = finalMother;
+                    final updatedMap = Map<String, dynamic>.from(
+                        globalStudentsData[mainIndex] as Map);
+                    updatedMap['tuteur_phone'] = finalTuteur;
+                    updatedMap['father_phone'] = finalFather;
+                    updatedMap['mother_phone'] = finalMother;
+                    globalStudentsData[mainIndex] = updatedMap;
                   }
 
                   final String dbKey = globalTuteursDb.containsKey(studentCode)
@@ -737,10 +757,13 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
                       : (globalTuteursDb.containsKey(codeUpper)
                       ? codeUpper
                       : studentCode);
-                  globalTuteursDb[dbKey] ??= {};
-                  globalTuteursDb[dbKey]!['tuteur_phone'] = finalTuteur;
-                  globalTuteursDb[dbKey]!['father_phone'] = finalFather;
-                  globalTuteursDb[dbKey]!['mother_phone'] = finalMother;
+                  if (dbKey.isNotEmpty) {
+                    globalTuteursDb[dbKey] =
+                    Map<String, String>.from(globalTuteursDb[dbKey] ?? {});
+                    globalTuteursDb[dbKey]!['tuteur_phone'] = finalTuteur;
+                    globalTuteursDb[dbKey]!['father_phone'] = finalFather;
+                    globalTuteursDb[dbKey]!['mother_phone'] = finalMother;
+                  }
 
                   // 2️⃣ تحديث لائحة "معلقة بمسار" بدون تكرار
                   globalPendingMassarEdits.removeWhere(
@@ -764,15 +787,23 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
                     'date': DateFormat('yyyy-MM-dd').format(DateTime.now()),
                   });
 
-                  // 3️⃣ الحفظ المحلي الفوري بكل المفاتيح المتوافقة مع بوابة أولياء الأمور
-                  await prefs.setString('saved_students_db_$storageKey',
-                      jsonEncode(globalStudentsData));
-                  await prefs.setString('saved_tuteurs_db_$storageKey',
-                      jsonEncode(globalTuteursDb));
+                  // 3️⃣ الحفظ المحلي الفوري بكل المفاتيح المتوافقة مع بوابة أولياء الأمور ولوحة القيادة
+                  final String encodedStudents = jsonEncode(globalStudentsData);
+                  final String encodedTuteurs = jsonEncode(globalTuteursDb);
                   final String encodedPending =
                   jsonEncode(globalPendingMassarEdits);
                   await prefs.setString(
+                      'saved_students_db_$storageKey', encodedStudents);
+                  await prefs.setString(
+                      'saved_students_db_${schoolCode}_', encodedStudents);
+                  await prefs.setString(
+                      'saved_tuteurs_db_$storageKey', encodedTuteurs);
+                  await prefs.setString(
+                      'saved_tuteurs_db_${schoolCode}_', encodedTuteurs);
+                  await prefs.setString(
                       'saved_pending_massar_$storageKey', encodedPending);
+                  await prefs.setString(
+                      'saved_pending_massar_${schoolCode}_', encodedPending);
                   await prefs.setString(
                       'saved_pending_massar_$schoolCode', encodedPending);
                   await prefs.setString(
@@ -796,18 +827,27 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
                   if (schoolCode.isNotEmpty && schoolCode != 'XYZ') {
                     final String adminName =
                         prefs.getString('admin_name') ?? 'الإدارة';
-                    unawaited(() async {
-                      try {
-                        await ScalableSchoolCloudService.savePhoneEdit(
-                          schoolCode: schoolCode,
-                          studentCode: studentCode,
-                          studentName: (student['name'] ?? '').toString(),
-                          newPhone: finalTuteur,
-                          authorName: adminName,
-                        ).timeout(const Duration(seconds: 6));
-                      } catch (_) {}
-                      try {
-                        await FirebaseFirestore.instance
+                    final String editDocId = studentCode.isNotEmpty
+                        ? studentCode
+                        : 'EDIT_${DateTime.now().millisecondsSinceEpoch}';
+                    try {
+                      await Future.wait([
+                        FirebaseFirestore.instance
+                            .collection('schools')
+                            .doc(schoolCode)
+                            .collection('phone_edits')
+                            .doc(editDocId)
+                            .set({
+                          'code': studentCode,
+                          'name': (student['name'] ?? '').toString(),
+                          'class': (student['class'] ?? '').toString(),
+                          'tuteur_phone': finalTuteur,
+                          'father_phone': finalFather,
+                          'mother_phone': finalMother,
+                          'author': adminName,
+                          'updated_at': FieldValue.serverTimestamp(),
+                        }, SetOptions(merge: true)),
+                        FirebaseFirestore.instance
                             .collection('schools')
                             .doc(schoolCode)
                             .collection('archive')
@@ -815,18 +855,28 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
                             .set({
                           'items': globalPendingMassarEdits,
                           'updated_at': FieldValue.serverTimestamp(),
-                        }, SetOptions(merge: true)).timeout(
-                            const Duration(seconds: 6));
-                      } catch (_) {}
-                      try {
-                        await FirebaseFirestore.instance
+                        }),
+                        FirebaseFirestore.instance
                             .collection('schools')
                             .doc(schoolCode)
-                            .update({
-                          'tuteurs_db.$dbKey': globalTuteursDb[dbKey],
+                            .set({
                           'pending_massar': globalPendingMassarEdits,
                           'updated_at': FieldValue.serverTimestamp(),
-                        }).timeout(const Duration(seconds: 6));
+                        }, SetOptions(merge: true)),
+                      ]).timeout(const Duration(seconds: 6));
+                    } catch (_) {}
+                    unawaited(() async {
+                      try {
+                        await ScalableSchoolCloudService.uploadBaseDataInChunks(
+                          schoolCode: schoolCode,
+                          schoolName: _schoolName,
+                          regionInfo: _regionInfo,
+                          students: globalStudentsData,
+                          tuteurs: globalTuteursDb,
+                          teachers: globalProfsRows,
+                          timetable: globalTimetableRows,
+                          notes: globalNotesRows,
+                        ).timeout(const Duration(seconds: 12));
                       } catch (_) {}
                     }());
                   }
@@ -1358,17 +1408,49 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
               jsonEncode(globalPendingMassarEdits));
         }
         try {
-          var pendingDoc = await FirebaseFirestore.instance
+          final pendingDoc = await FirebaseFirestore.instance
               .collection('schools')
               .doc(_schoolCode)
               .collection('archive')
               .doc('pending_massar')
               .get();
-          if (pendingDoc.exists && pendingDoc.data()?['items'] != null) {
-            globalPendingMassarEdits =
-                List<dynamic>.from(pendingDoc.data()!['items']);
-            await prefs.setString('saved_pending_massar_$storageKey',
-                jsonEncode(globalPendingMassarEdits));
+          if (pendingDoc.exists && pendingDoc.data()?['items'] is List) {
+            final cloudPending =
+            List<dynamic>.from(pendingDoc.data()!['items']);
+            if (cloudPending.isNotEmpty) {
+              globalPendingMassarEdits = cloudPending;
+              await prefs.setString('saved_pending_massar_$storageKey',
+                  jsonEncode(globalPendingMassarEdits));
+            }
+          }
+        } catch (_) {}
+        try {
+          final editsSnap = await FirebaseFirestore.instance
+              .collection('schools')
+              .doc(_schoolCode)
+              .collection('phone_edits')
+              .get();
+          for (final d in editsSnap.docs) {
+            final ed = d.data();
+            final eCode = (ed['code'] ?? d.id).toString().trim().toUpperCase();
+            if (eCode.isEmpty) continue;
+            final idx = globalStudentsData.indexWhere((s) =>
+            s is Map &&
+                (s['code'] ?? '').toString().trim().toUpperCase() == eCode);
+            if (idx != -1) {
+              final st =
+              Map<String, dynamic>.from(globalStudentsData[idx] as Map);
+              if (ed['tuteur_phone'] != null) {
+                st['tuteur_phone'] = ed['tuteur_phone'];
+              }
+              if (ed['father_phone'] != null) {
+                st['father_phone'] = ed['father_phone'];
+              }
+              if (ed['mother_phone'] != null) {
+                st['mother_phone'] = ed['mother_phone'];
+              }
+              globalStudentsData[idx] = st;
+            }
           }
         } catch (_) {}
       }
@@ -4934,7 +5016,31 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
       if (mounted && _isLoading) setState(() => _isLoading = false);
     }
   }
+  String _formatMassarBirthDate(dynamic cell, [String fallbackRaw = '']) {
+    String raw = cell != null ? _extractExcelCellText(cell).trim() : '';
+    if (raw.isEmpty) raw = fallbackRaw.trim();
+    if (raw.isEmpty || raw == 'null' || raw == 'nan') return '';
+    raw = _normalizeArabicDigits(raw);
 
+    // 1. إذا كان مخزناً في إكسل كرقم تسلسلي للتاريخ (مثلاً 39918 أو 39918.0)
+    final numVal = double.tryParse(raw.replaceAll(',', '.'));
+    if (numVal != null && numVal >= 15000 && numVal <= 65000) {
+      final dt = DateTime(1899, 12, 30).add(Duration(days: numVal.round()));
+      return '${dt.day.toString().padLeft(2, '0')}/${dt.month.toString().padLeft(2, '0')}/${dt.year}';
+    }
+
+    // 2. تنظيف أي وقت مرفق بالتاريخ
+    final clean = raw.split(RegExp(r'[T\s]+')).first.trim();
+    final ymd = RegExp(r'^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$').firstMatch(clean);
+    if (ymd != null) {
+      return '${ymd.group(3)!.padLeft(2, '0')}/${ymd.group(2)!.padLeft(2, '0')}/${ymd.group(1)}';
+    }
+    final dmy = RegExp(r'^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$').firstMatch(clean);
+    if (dmy != null) {
+      return '${dmy.group(1)!.padLeft(2, '0')}/${dmy.group(2)!.padLeft(2, '0')}/${dmy.group(3)}';
+    }
+    return clean;
+  }
   Future<void> _importEleveFile() async {
     try {
       final dynamic fileResult = await _pickFile();
@@ -4958,14 +5064,28 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
       }
 
       var excel = Excel.decodeBytes(bytes);
+      Map<String, List<List<String>>> smartSheets = {};
+      try {
+        smartSheets = _readXlsxSheetsSmart(bytes);
+      } catch (_) {}
 
       for (var sheetName in excel.tables.keys) {
         if (sheetName.toLowerCase().contains('tuteur') ||
             ['Mère', 'Elève', 'data'].contains(sheetName)) continue;
         var sheet = excel.tables[sheetName];
         if (sheet == null) continue;
+        final smartRows = smartSheets[sheetName] ?? const <List<String>>[];
 
-        for (var row in sheet.rows) {
+        int dobColIdx = 5; // العمود F افتراضياً
+        for (int rIdx = 0; rIdx < sheet.rows.length; rIdx++) {
+          final row = sheet.rows[rIdx];
+          for (int c = 0; c < row.length; c++) {
+            final hdr = (row[c]?.value?.toString() ?? '').trim();
+            if (hdr.contains('تاريخ الإزدياد') || hdr.contains('تاريخ الازدياد')) {
+              dobColIdx = c;
+              break;
+            }
+          }
           try {
             if (row.isEmpty) continue;
 
@@ -5063,11 +5183,26 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
                   ? _extractExcelCellText(row[4]).trim()
                   : 'ذكر';
               if (gender.isEmpty) gender = 'ذكر';
-              String birthDate = (row.length > 5 && row[5] != null)
-                  ? _extractExcelCellText(row[5]).trim()
+              final String smartDobFallback =
+              (rIdx < smartRows.length && dobColIdx < smartRows[rIdx].length)
+                  ? smartRows[rIdx][dobColIdx]
                   : '';
+              String birthDate = _formatMassarBirthDate(
+                (row.length > dobColIdx) ? row[dobColIdx] : null,
+                smartDobFallback,
+              );
+              if (birthDate.isEmpty && dobColIdx != 5) {
+                final String smartColF =
+                (rIdx < smartRows.length && 5 < smartRows[rIdx].length)
+                    ? smartRows[rIdx][5]
+                    : '';
+                birthDate = _formatMassarBirthDate(
+                  (row.length > 5) ? row[5] : null,
+                  smartColF,
+                );
+              }
               String birthPlace = (row.length > 6 && row[6] != null)
-                  ? row[6]!.value.toString().trim()
+                  ? _extractExcelCellText(row[6]).trim()
                   : '';
 
               loadedData.add({
@@ -6011,9 +6146,9 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
                       ),
               ),
               const SizedBox(height: 24),
-              const Text('استيراد ملفات القن السري (مسار)',
+              Text('استيراد ملفات القن السري (مسار)',
                   style: TextStyle(
-                      color: Color(0xFF38BDF8),
+                      color: AppThemeHelper.accentLink(context),
                       fontWeight: FontWeight.bold,
                       fontSize: 14)),
               const SizedBox(height: 10),
@@ -6054,9 +6189,9 @@ class _ImportCenterPageState extends State<ImportCenterPage> {
                 },
               ),
               const SizedBox(height: 14),
-              const Text('استيراد الشؤون التربوية',
+              Text('استيراد الشؤون التربوية',
                   style: TextStyle(
-                      color: Color(0xFF38BDF8),
+                      color: AppThemeHelper.accentLink(context),
                       fontWeight: FontWeight.bold,
                       fontSize: 14)),
               const SizedBox(height: 10),

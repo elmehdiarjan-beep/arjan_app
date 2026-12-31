@@ -17,6 +17,11 @@ class _SettingsPageState extends State<SettingsPage> {
   String _currentDeviceId = 'PC-ARJAN-01';
   StreamSubscription<DocumentSnapshot>? _deviceStatusSubscription;
 
+  bool _showDeveloperAiCard = false;
+  int _versionTapCount = 0;
+  final TextEditingController _customAiKeyController = TextEditingController();
+  bool _isSavingCustomAiKey = false;
+
   @override
   void initState() {
     super.initState();
@@ -27,6 +32,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   void dispose() {
+    _customAiKeyController.dispose();
     _deviceStatusSubscription
         ?.cancel(); // 👈 إلغاء الاشتراك عند إغلاق الصفحة (مهم جداً لتفادي تسريب الذاكرة)
     super.dispose();
@@ -160,6 +166,11 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> _loadSettingsData() async {
     final prefs = await SharedPreferences.getInstance();
     _schoolCode = (prefs.getString('school_code') ?? 'XYZ').trim();
+    final loadedCustomKey =
+    await CloudAiService.loadCustomSchoolKey(_schoolCode);
+    if (mounted) {
+      _customAiKeyController.text = loadedCustomKey;
+    }
 
     final header = await TimetableHelper.loadSchoolHeaderData();
 
@@ -1118,111 +1129,28 @@ class _SettingsPageState extends State<SettingsPage> {
     } catch (_) {}
   }
 
-  static const String _assistantSystemContext = '''
-أنت "مساعد أرجان الذكي" المدمج داخل تطبيق التدبير الإداري (Arjan Admin ERP - v${GitHubInAppUpdater.currentVersion}) الخاص بالإدارة التربوية بالمغرب.أجب دائماً باللغة العربية الواضحة (أو الدارجة المهنية المبسطة إذا سُئلت بها) وبخطوات عملية مختصرة.
-
-فيما يلي السياق الكامل لبنية التطبيق ووظيفة كل بوابة وصيغ الملفات:
-1. لوحة التحكم الرئيسية تضم 8 بوابات:
-- مركز الاستيراد والبيانات
-- إدارة التلاميذ والأولياء
-- بوابة الأساتذة
-- استعمال الزمن
-- بوابة الغياب
-- مولّد الوثائق
-- الإحصاءات المتكاملة
-- الإعدادات
-
-2. صيغ ملفات Excel / CSV وطريقة الاستيراد والدمج:
-- ملف الأولياء: ملف CSV UTF-8 (فاصلة أو فاصلة منقوطة) مستخرج عبر دمج أوراق Tuteur من ملفات مسار بواسطة Excel Power Query (يستخرج العمود H لرقم البطاقة الوطنية CIN، واسم وهواتف الوصي والأب والأم، والمهنة والعنوان). يضم أيضاً زر "تعديل سريع لأرقام التلميذ" و"إصلاح الأرقام الخاطئة".
-- ملف التلاميذ: ملف Excel الرسمي من مسار (.xlsx) عبر 3 خيارات:
-  1) ملف التلاميذ الأساسي (ListEleve_*.xlsx).
-  2) التلاميذ الوافدين (ListEleveRecus) - يرتبط بمجلد حركية التلاميذ.
-  3) التلاميذ المغادرين (ListElevePartant) - يرتبط بمجلد حركية التلاميذ.
-- القن السري: القن السري للتلاميذ بصيغة CSV، والقن السري للأولياء بصيغة Excel (.xlsx).
-- ملف الأطر: تصدير قالب جاهز (liste_cadres.xlsx) فيه لائحة الأساتذة المستخرجة من استعمال الزمن + أطر الإدارة (العمود F المهمة و G الهاتف)، ثم تعبئة الهواتف واستيراده.
-- استعمال الزمن: ملف CSV المُصدّر من برنامج FET (الأعمدة: Subject, Teachers, Students Sets, Day, Hour, Room).
-- فروض المراقبة المستمرة: ملفات CSV حسب المستوى والمسلك (تحتفظ بالفرض 1 والفرض 2 معاً)، أو نماذج أوراق التنقيط (.xlsx) حسب شعبة الآداب وشعبة العلوم لاستخلاص وجود الأنشطة المندمجة وعدد الفروض تلقائياً.
-- أجندة الفروض والامتحانات والعطل: تحميل نموذج الإكسل الموحد الجاهز بـ 3 أوراق (جدولة_الفروض، الامتحانات_والمحطات، لائحة_العطل من المقرر 077-26) أو استيراد الجدول الأفقي للناظر مباشرة.
-- الغياب الشهري التراكمي: ملفات مسار (.xlsx أو .csv)؛ يقوم التطبيق بدمج الأشهر تراكمياً دون تكرار مع إمكانية حذف أي شهر.
-- المواظبة والسلوك: تصدير واستيراد قالب Excel لحساب النقطة على 20 تلقائياً مع حفظ سجل زمني (Timestamp + history_log) لكل تعديل.
-- ملاحظة مهمة: ملفات Excel القديمة بصيغة (.xls 97-2003) يجب فتحها في Excel وحفظها بصيغة (.xlsx) قبل الاستيراد.
-
-3. وظائف البوابات والأزرار:
-- بوابة إدارة التلاميذ والأولياء: البحث بالاسم/القسم/مسار/الهاتف، التحديد المتعدد، إرسال إشعارات SMS/واتساب فردية أو تتابعية، الغياب اليومي، إشعار النقط، لائحة "معلقة بمسار" لتحديث الأرقام، البطاقة التربوية الشاملة (PDF + زيارات الولي + ملاحظات الأساتذة + تتبع حالة كل إشعار: تم الرد/الحضور/الحل)، والأرشيف واستيراد رسائل SMS وواتساب القديمة.
-- بوابة الأساتذة: تتبع مسك النقط (الكل / الفرض 1 / الفرض 2 + تذكير جماعي)، الموجهون للإدارة، الحالة الصحية، تواصل الأولياء والأساتذة، الحالات الانضباطية، رخص الأساتذة، وبطاقة الأستاذ.
-- زر ARJAN في الشريط السفلي لكل بوابة: يفتح دليل أرقام الإدارة التربوية ورقم المطور (0706438755) مع أزرار الاتصال والواتساب والـ SMS والنسخ والرسالة الجماعية.
-- زر «مجلد الوثائق»: يفتح مباشرة مجلد حفظ وثائق التطبيق (Downloads/التدبير الإداري على Windows، أو قائمة الملفات المحفوظة على الهاتف).
-- بوابة الغياب: الإدخال السريع المتتالي برقم الترتيب أو الاسم ثم زر ESPACE، أرشفة وإرسال SMS جماعي، سكان الورقة الأسبوعية بالذكاء الاصطناعي (دمج غير إتلافي)، والتعبئة الآمنة في مسار على Windows عبر Microsoft Edge (تشغيل Edge بالمنفذ `--remote-debugging-port=9222` عبر massar_cdp_sync.py).
-- مولّد الوثائق: التقرير الذكي بالدارجة أو التسجيل الصوتي (AI)، اللوائح، التقارير السلوكية والجماعية، دفتر/ورقة التنقيط، مسك النقط بالكاميرا/الصوت، محضر الدعم والتعويض، حركية التلاميذ، التطبيب، الإشعارات والالتزامات، قصاصات القن السري، وأوراق الغياب الأسبوعية.
-- الإعدادات: صانع ترويسة الوزارة 600 DPI، رفع الشعارات، إدارة الأعضاء وطلبات الأجهزة، الرقم السري للمسح، التجهيز التلقائي في الخلفية عند التشغيل، الوضع الليلي/الفاتح، والمساعد الذكي.
-''';
-
-  String _offlineAssistantFallback(String question) {
-    final q = question.toLowerCase();
-    if (q.contains('اولياء') ||
-        q.contains('أولياء') ||
-        q.contains('power query') ||
-        q.contains('دمج') ||
-        q.contains('csv')) {
-      return '📌 طريقة تجهيز ودمج ملف الأولياء:\n'
-          '1. ضع جميع ملفات الأقسام في مجلد واحد.\n'
-          '2. في Excel: Données ← Obtenir des données ← À partir d\'un fichier ← Dossier ثم اختر ورقة Tuteur واضغط Combiner et charger.\n'
-          '3. احفظ الملف بصيغة: CSV UTF-8 (*.csv) لضمان دعم العربية.\n'
-          '4. في التطبيق افتح «مركز الاستيراد» ← الزر الأصفر «ملف الأولياء» ← «استيراد ملف جديد».';
-    }
-    if (q.contains('edge') ||
-        q.contains('مسار') ||
-        q.contains('تعبئة') ||
-        q.contains('9222')) {
-      return '🚀 التعبئة التلقائية في مسار (Edge على Windows):\n'
-          '1. افتح Edge عبر الاختصار المزود بالخيار: --remote-debugging-port=9222\n'
-          '2. سجّل الدخول لمسار وافتح جدول الغياب اليومي للقسم والتاريخ.\n'
-          '3. في «بوابة الغياب» سجّل المتغيبين بسرعة بزر ESPACE ثم اضغط زر 🚀 «تعبئة في مسار (Edge)».\n'
-          '4. سيعلّم السكربت الساعات ويلوّن الصفوف بالأخضر لتراجعها وتضغط حفظ بيدك.';
-    }
-    if (q.contains('تلاميذ') ||
-        q.contains('وافد') ||
-        q.contains('مغادر') ||
-        q.contains('حركية')) {
-      return '🎓 ملفات التلاميذ وحركيتهم:\n'
-          '• ملف التلاميذ الأساسي: ملف مسار ListEleve_*.xlsx.\n'
-          '• عند الضغط على الزر الأخضر «ملف التلاميذ» تجد 3 أقسام: الأساسي، الوافدين (ListEleveRecus)، والمغادرين (ListElevePartant).\n'
-          '• الوافدون والمغادرون يُربطون تلقائياً بمجلد «حركية التلاميذ» داخل مولد الوثائق لطباعة طلبات وإرساليات الملفات المدرسية.';
-    }
-    if (q.contains('استعمال الزمن') || q.contains('fet')) {
-      return '📅 استيراد استعمال الزمن:\n'
-          '• صدّر جدول الحصص بصيغة CSV من برنامج FET بحيث يحتوي على الأعمدة:\n'
-          'Subject, Teachers, Students Sets, Day, Hour, Room\n'
-          '• استورده من «مركز الاستيراد» ← «استعمال الزمن»، ليتم ربطه بجميع البوابات (بوابة الأساتذة، بوابة الغياب، القاعات، والوثائق).';
-    }
-    if (q.contains('شعار') || q.contains('ترويسة') || q.contains('لوغو')) {
-      return '🏛️ إعداد الشعارات والترويسة:\n'
-          'من بوابة الإعدادات يمكنك استخدام «صانع ترويسة الوزارة الاحترافي» لتوليد ترويسة رسمية 600 DPI بالعربية وتيفيناغ واعتمادها مباشرة، كما يمكنك رفع لوغو المؤسسة على اليسار.';
-    }
-    if (q.contains('xls') || q.contains('خطأ') || q.contains('قراءة')) {
-      return '⚠️ حل مشكلة قراءة ملفات Excel القديمة (.xls):\n'
-          'إذا صدّر مسار ملفاً بصيغة .xls القديمة، افتحه في Excel ثم اختر Enregistrer sous بصيغة Excel Workbook (.xlsx) ثم أعد استيراده داخل التطبيق.';
-    }
-    return '🤖 أنا مساعد أرجان الذكي!\n'
-        'يمكنك سؤالي عن:\n'
-        '• دمج ملفات الأولياء (CSV UTF-8 / Power Query)\n'
-        '• استيراد التلاميذ والوافدين والمغادرين واستعمال الزمن (FET)\n'
-        '• المسك السريع للغياب والتعبئة في Edge (المنفذ 9222)\n'
-        '• صانع ترويسة الوزارة، مولد الوثائق، أو أي زر في التطبيق.';
-  }
-
   Future<void> _showAiAssistantBotDialog(BuildContext context) async {
+    final prefs = await SharedPreferences.getInstance();
+    final String adminName = (prefs.getString('admin_name') ?? '').trim();
+
+    final List<Map<String, String>> learnedMemory =
+    await CloudAiService.loadGlobalRobotMemory();
+    final List<Map<String, String>> savedSession =
+    await CloudAiService.loadRobotSessionHistory();
+
     final List<Map<String, String>> messages = [
       {
         'role': 'bot',
         'text':
-            'مرحباً بك في مساعد أرجان الذكي 🤖!\nأنا مبرمج بمعرفة كاملة حول بنية التطبيق، صيغ ملفات مسار و Excel و FET، وطريقة عمل كل بوابة وزر.\nاسألني أي سؤال أو اختر أحد الأسئلة السريعة أدناه:',
+        'مرحباً بك! أنا مساعد أرجان الذكي 🤖\nأعرف جميع بوابات التطبيق وطريقة استخراج ملفات مسار وFET، وأتحقق من ملفات مؤسستك الحية.\n${CloudAiService.getLiveMissingFilesSummary()}',
       },
+      ...savedSession,
     ];
+
     final TextEditingController inputCtrl = TextEditingController();
     final ScrollController scrollCtrl = ScrollController();
     bool isThinking = false;
-    String connectionLabel = 'جاري فحص الاتصال...';
+    String connectionLabel = 'جاري الفحص...';
     Color connectionColor = const Color(0xFFFDE047);
 
     Future<bool> checkOnlineConnection() async {
@@ -1230,8 +1158,8 @@ class _SettingsPageState extends State<SettingsPage> {
       if (kIsWeb) return true;
       try {
         final res =
-            await InternetAddress.lookup('generativelanguage.googleapis.com')
-                .timeout(const Duration(seconds: 4));
+        await InternetAddress.lookup('generativelanguage.googleapis.com')
+            .timeout(const Duration(seconds: 4));
         return res.isNotEmpty && res.first.rawAddress.isNotEmpty;
       } catch (_) {
         return false;
@@ -1241,11 +1169,12 @@ class _SettingsPageState extends State<SettingsPage> {
     bool didKickInitialCheck = false;
     final bool hasConfiguredKeys = CloudAiService.statusNotifier.value.isReady;
     connectionLabel = hasConfiguredKeys
-        ? 'جاهز للاتصال بالذكاء السحابي 🟢'
-        : 'بدون مفاتيح سحابية (الوضع المحلي الذكي 🟠)';
+        ? 'متصل بالذكاء التفاعلي السحابي 🟢'
+        : 'الوضع الذكي المحلي المدمج 🟠';
     connectionColor =
     hasConfiguredKeys ? const Color(0xFF34D399) : const Color(0xFFF59E0B);
 
+    if (!context.mounted) return;
     await showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -1254,26 +1183,19 @@ class _SettingsPageState extends State<SettingsPage> {
             didKickInitialCheck = true;
             unawaited(checkOnlineConnection().then((online) {
               if (!dCtx.mounted) return;
-              final ready = online && CloudAiService.statusNotifier.value.isReady;
+              final ready =
+                  online && CloudAiService.statusNotifier.value.isReady;
               setDState(() {
                 connectionLabel = ready
-                    ? 'متصل بالذكاء السحابي 🟢'
-                    : (!online
-                    ? 'بدون اتصال بالسحابة (الوضع المحلي الذكي 🟠)'
-                    : 'بانتظار إضافة مفاتيح AI في Firestore 🟠');
+                    ? 'متصل بالسحابة (${learnedMemory.length} قاعدة معرفة متراكمة) 🟢'
+                    : 'الوضع الذكي المحلي (بدون أنترنت 100%) 🟠';
                 connectionColor =
                 ready ? const Color(0xFF34D399) : const Color(0xFFF59E0B);
               });
             }));
           }
-          Future<void> sendQuestion(String rawQuestion) async {
-            final q = rawQuestion.trim();
-            if (q.isEmpty || isThinking) return;
-            inputCtrl.clear();
-            setDState(() {
-              messages.add({'role': 'user', 'text': q});
-              isThinking = true;
-            });
+
+          void scrollToBottom() {
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (scrollCtrl.hasClients) {
                 scrollCtrl.animateTo(
@@ -1283,53 +1205,82 @@ class _SettingsPageState extends State<SettingsPage> {
                 );
               }
             });
+          }
+
+          Future<void> sendQuestion(String rawQuestion) async {
+            final q = rawQuestion.trim();
+            if (q.isEmpty || isThinking) return;
+            inputCtrl.clear();
+            setDState(() {
+              messages.add({'role': 'user', 'text': q});
+              isThinking = true;
+            });
+            scrollToBottom();
 
             String answer = '';
             try {
               final bool online = await checkOnlineConnection();
               if (!online) {
                 setDState(() {
-                  connectionLabel = 'بدون اتصال بالإنترنت — وضع محلي 🟠';
+                  connectionLabel =
+                  'وضع بدون أنترنت — قاعدة المعرفة المدمجة 🟠';
                   connectionColor = const Color(0xFFF59E0B);
                 });
-                answer =
-                    '${_offlineAssistantFallback(q)}\n\n(ℹ️ تعذر الاتصال بالسحابة حالياً، تم الرد من قاعدة المعرفة المحلية المدمجة).';
+                answer = CloudAiService.offlineAssistantAnswer(
+                  q,
+                  schoolName: _schoolName,
+                );
               } else {
+                final sessionWithoutWelcome = messages.length > 1
+                    ? messages.sublist(1)
+                    : <Map<String, String>>[];
+                final recent10 = sessionWithoutWelcome.length > 10
+                    ? sessionWithoutWelcome
+                    .sublist(sessionWithoutWelcome.length - 10)
+                    : sessionWithoutWelcome;
+                final historyText = recent10
+                    .map((m) =>
+                '${m['role'] == 'user' ? 'المستعمل' : 'الروبو'}: ${m['text']}')
+                    .join('\n');
+
+                final systemPrompt = CloudAiService.buildRobotSystemPrompt(
+                  schoolName: _schoolName,
+                  schoolCode: _schoolCode,
+                  learnedQa: learnedMemory,
+                );
+
+                final fullPrompt = '''
+$systemPrompt
+
+سجل الحوار الحالي (آخر 10 رسائل):
+$historyText
+
+أجب بدقة واختصار عملي عن آخر سؤال للمستعمل.
+''';
+                answer = await CloudAiService.generateText(
+                  fullPrompt,
+                  temperature: 0.25,
+                );
                 setDState(() {
                   connectionLabel = 'متصل بالذكاء السحابي 🟢';
                   connectionColor = const Color(0xFF34D399);
                 });
-                final recentHistory = messages
-                    .skip(messages.length > 7 ? messages.length - 7 : 0)
-                    .map((m) =>
-                        '${m['role'] == 'user' ? 'المستخدم' : 'المساعد'}: ${m['text']}')
-                    .join('\n');
-
-                final fullPrompt = '''
-$_assistantSystemContext
-
-حالة المؤسسة الحالية في التطبيق:
-- اسم المؤسسة: $_schoolName
-- كود المؤسسة: $_schoolCode
-- عدد التلاميذ المستوردين: ${globalStudentsData.length}
-- عدد حصص استعمال الزمن: ${globalTimetableRows.length}
-- عدد الأطر: ${globalProfsRows.length}
-
-سجل المحادثة الأخيرة:
-$recentHistory
-
-أجب بدقة ووضوح عن آخر سؤال للمستخدم.
-''';
-                answer = await CloudAiService.generateText(fullPrompt,
-                    temperature: 0.25);
+                unawaited(CloudAiService.saveToGlobalRobotMemory(
+                  q,
+                  answer,
+                  schoolName: _schoolName,
+                  adminName: adminName,
+                ));
               }
-            } catch (e) {
+            } catch (_) {
               setDState(() {
-                connectionLabel = 'تعذر الاتصال السحابي — وضع محلي 🟠';
+                connectionLabel = 'الوضع الذكي المحلي المدمج 🟠';
                 connectionColor = const Color(0xFFF59E0B);
               });
-              answer =
-                  '${_offlineAssistantFallback(q)}\n\n(⚠️ ملاحظة: تعذر إتمام الطلب السحابي: $e)';
+              answer = CloudAiService.offlineAssistantAnswer(
+                q,
+                schoolName: _schoolName,
+              );
             }
 
             if (dCtx.mounted) {
@@ -1337,15 +1288,11 @@ $recentHistory
                 messages.add({'role': 'bot', 'text': answer.trim()});
                 isThinking = false;
               });
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (scrollCtrl.hasClients) {
-                  scrollCtrl.animateTo(
-                    scrollCtrl.position.maxScrollExtent,
-                    duration: const Duration(milliseconds: 250),
-                    curve: Curves.easeOut,
-                  );
-                }
-              });
+              final sessionOnly = messages.length > 1
+                  ? messages.sublist(1)
+                  : <Map<String, String>>[];
+              unawaited(CloudAiService.saveRobotSessionHistory(sessionOnly));
+              scrollToBottom();
             }
           }
 
@@ -1368,7 +1315,7 @@ $recentHistory
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'مساعد أرجان الذكي (روبوت الدعم)',
+                          'مساعد أرجان الذكي',
                           style: TextStyle(
                               color: AppThemeHelper.textPrimary(dCtx),
                               fontSize: 15,
@@ -1385,13 +1332,14 @@ $recentHistory
                     ),
                   ),
                   IconButton(
-                    tooltip: 'مسح المحادثة',
+                    tooltip: 'مسح محادثة الجلسة الحالية',
                     icon: Icon(Icons.delete_sweep,
                         color: AppThemeHelper.textSecondary(dCtx), size: 20),
                     onPressed: () {
                       setDState(() {
                         messages.removeRange(1, messages.length);
                       });
+                      unawaited(CloudAiService.clearRobotSessionHistory());
                     },
                   ),
                   IconButton(
@@ -1410,11 +1358,11 @@ $recentHistory
                       scrollDirection: Axis.horizontal,
                       child: Row(
                         children: [
-                          for (final qChip in [
-                            'كيف أدمج ملفات الأولياء CSV؟',
-                            'كيف أشغل التعبئة في Edge؟',
-                            'صيغ ملفات مسار و FET المطلوبة؟',
-                            'كيف أصمم ترويسة الوزارة؟',
+                          for (final qChip in const [
+                            'شنو الملفات اللي ناقصاني دابا؟',
+                            'كيفاش نستخرج ملف الأولياء من مسار؟',
+                            'كيفاش نربط مسار بمتصفح Edge؟',
+                            'كيفاش نصمم ترويسة الوزارة؟',
                           ])
                             Padding(
                               padding: const EdgeInsets.only(left: 6),
@@ -1439,7 +1387,7 @@ $recentHistory
                           color: AppThemeHelper.surfaceAlt(dCtx),
                           borderRadius: BorderRadius.circular(12),
                           border:
-                              Border.all(color: AppThemeHelper.border(dCtx)),
+                          Border.all(color: AppThemeHelper.border(dCtx)),
                         ),
                         child: ListView.builder(
                           controller: scrollCtrl,
@@ -1457,7 +1405,7 @@ $recentHistory
                                             strokeWidth: 2,
                                             color: Color(0xFF0EA5E9))),
                                     SizedBox(width: 8),
-                                    Text('جاري تحليل سؤالك...',
+                                    Text('جاري التفكير...',
                                         style: TextStyle(
                                             color: Color(0xFF0EA5E9),
                                             fontSize: 11.5)),
@@ -1476,7 +1424,7 @@ $recentHistory
                                 padding: const EdgeInsets.symmetric(
                                     horizontal: 12, vertical: 8),
                                 constraints:
-                                    const BoxConstraints(maxWidth: 420),
+                                const BoxConstraints(maxWidth: 420),
                                 decoration: BoxDecoration(
                                   color: isUser
                                       ? const Color(0xFF1D4ED8)
@@ -1510,7 +1458,7 @@ $recentHistory
                                 fontSize: 12.5),
                             decoration: InputDecoration(
                               hintText:
-                                  'اكتب سؤالك حول أي بوابة أو ملف في التطبيق...',
+                              'اكتب سؤالك حول أي بوابة أو ملف في التطبيق...',
                               filled: true,
                               fillColor: AppThemeHelper.surfaceAlt(dCtx),
                               isDense: true,
@@ -1572,15 +1520,14 @@ $recentHistory
             ),
           ],
         ),
-        bottomNavigationBar: _AnimatedArjanMiniRobotBar(
-          onTap: () => _showAiAssistantBotDialog(context),
-        ),
-        body: Container(
-          decoration: BoxDecoration(
-            gradient: AppThemeHelper.pageGradient(context),
-          ),
-          child: ListView(
-            padding: const EdgeInsets.all(16.0),
+        body: Stack(
+            children: [
+        Container(
+        decoration: BoxDecoration(
+        gradient: AppThemeHelper.pageGradient(context),
+      ),
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(16.0, 16.0, 16.0, 118.0),
             children: [
 
               Text('إدارة الحساب والمؤسسة',
@@ -1870,60 +1817,179 @@ $recentHistory
                 ),
                 const SizedBox(height: 10),
               ],
-              ValueListenableBuilder<CloudAiStatus>(
-                valueListenable: CloudAiService.statusNotifier,
-                builder: (context, aiStatus, _) {
-                  return Card(
-                    color: AppThemeHelper.surface(context),
-                    child: ListTile(
-                      leading: const Icon(Icons.auto_awesome,
-                          color: Color(0xFF10B981)),
-                      title: Text(
-                        aiStatus.isReady
-                            ? 'الذكاء الاصطناعي السحابي: متصل وجاهز ✅'
-                            : (!aiStatus.enabled
-                            ? 'الذكاء الاصطناعي السحابي: متوقف حالياً'
-                            : 'الذكاء الاصطناعي: بدون مفاتيح في السحابة ⚠️'),
+              Card(
+                color: AppThemeHelper.surface(context),
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(Icons.vpn_key_outlined,
+                              color: Color(0xFF0EA5E9), size: 20),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'مفتاح الذكاء الاصطناعي الخاص بالمؤسسة (اختياري)',
+                              style: TextStyle(
+                                color: AppThemeHelper.textPrimary(context),
+                                fontWeight: FontWeight.bold,
+                                fontSize: 13.5,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'اتركه فارغاً لاستعمال المفاتيح السحابية المشتركة، أو أدخل مفتاحك المجاني (AIza... لـ Gemini أو gsk_... لـ Groq أو sk-or-... لـ OpenRouter) لحصة مستقلة.',
                         style: TextStyle(
-                            color: AppThemeHelper.textPrimary(context),
-                            fontWeight: FontWeight.bold,
-                            fontSize: 13.5),
+                          color: AppThemeHelper.textSecondary(context),
+                          fontSize: 11,
+                          height: 1.35,
+                        ),
                       ),
-                      subtitle: Text(
-                        aiStatus.isReady
-                            ? 'النموذج النشط: ${aiStatus.activeModel} • مفاتيح: ${aiStatus.keysCount}${aiStatus.hasFallback ? ' + احتياطي' : ''}'
-                            : 'أضف gemini_keys أو fallback_key في Firestore ← system_config/ai_settings',
-                        style: TextStyle(
-                            color: aiStatus.isReady
-                                ? AppThemeHelper.accentSubLink(context)
-                                : const Color(0xFFF59E0B),
-                            fontSize: 11.5),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _customAiKeyController,
+                              obscureText: true,
+                              style: TextStyle(
+                                color: AppThemeHelper.textPrimary(context),
+                                fontSize: 12.5,
+                              ),
+                              decoration: InputDecoration(
+                                hintText: 'AIza... أو gsk_... أو sk-or-...',
+                                filled: true,
+                                fillColor: AppThemeHelper.surfaceAlt(context),
+                                isDense: true,
+                                border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(8)),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          ElevatedButton(
+                            onPressed: _isSavingCustomAiKey
+                                ? null
+                                : () async {
+                              setState(
+                                      () => _isSavingCustomAiKey = true);
+                              try {
+                                await CloudAiService.setCustomSchoolKey(
+                                  _schoolCode,
+                                  _customAiKeyController.text.trim(),
+                                );
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context)
+                                      .showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        _customAiKeyController.text
+                                            .trim()
+                                            .isEmpty
+                                            ? 'ℹ️ تم مسح المفتاح الخاص والعودة للمفاتيح السحابية'
+                                            : '✅ تم حفظ مفتاح الذكاء الاصطناعي الخاص بالمؤسسة',
+                                      ),
+                                      backgroundColor: Colors.green,
+                                    ),
+                                  );
+                                }
+                              } catch (e) {
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context)
+                                      .showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                          '⚠️ تعذر الحفظ السحابي: $e'),
+                                      backgroundColor: Colors.orange,
+                                    ),
+                                  );
+                                }
+                              } finally {
+                                if (mounted) {
+                                  setState(() =>
+                                  _isSavingCustomAiKey = false);
+                                }
+                              }
+                            },
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF15803D),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 14, vertical: 12),
+                            ),
+                            child: Text(
+                              _isSavingCustomAiKey ? '...' : 'حفظ',
+                              style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 12),
+                            ),
+                          ),
+                        ],
                       ),
-                      trailing: IconButton(
-                        tooltip: 'تحديث المزامنة من السحابة',
-                        icon: Icon(Icons.sync,
-                            color: AppThemeHelper.accentLink(context)),
-                        onPressed: () async {
-                          final ok = await CloudAiService.refreshSync();
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                              content: Text(ok
-                                  ? '✅ تم تحديث إعدادات الذكاء الاصطناعي السحابي'
-                                  : '⚠️ تعذر الاتصال بالسحابة مؤقتاً'),
-                              backgroundColor:
-                                  ok ? Colors.green : Colors.orange,
-                            ));
-                          }
-                        },
-                      ),
-                    ),
-                  );
-                },
+                    ],
+                  ),
+                ),
               ),
               const SizedBox(height: 10),
-
-
-
+              if (_showDeveloperAiCard) ...[
+                ValueListenableBuilder<CloudAiStatus>(
+                  valueListenable: CloudAiService.statusNotifier,
+                  builder: (context, aiStatus, _) {
+                    return Card(
+                      color: AppThemeHelper.surface(context),
+                      child: ListTile(
+                        leading: const Icon(Icons.auto_awesome,
+                            color: Color(0xFF10B981)),
+                        title: Text(
+                          aiStatus.isReady
+                              ? 'الذكاء الاصطناعي السحابي: متصل وجاهز ✅'
+                              : (!aiStatus.enabled
+                              ? 'الذكاء الاصطناعي السحابي: متوقف حالياً'
+                              : 'الذكاء الاصطناعي: بدون مفاتيح في السحابة ⚠️'),
+                          style: TextStyle(
+                              color: AppThemeHelper.textPrimary(context),
+                              fontWeight: FontWeight.bold,
+                              fontSize: 13.5),
+                        ),
+                        subtitle: Text(
+                          aiStatus.isReady
+                              ? 'النموذج النشط: ${aiStatus.activeModel} • إجمالي المفاتيح: ${aiStatus.keysCount}${aiStatus.hasFallback ? ' + احتياطي' : ''}'
+                              : 'أضف gemini_keys أو groq_keys أو openrouter_keys في Firestore ← system_config/ai_settings',
+                          style: TextStyle(
+                              color: aiStatus.isReady
+                                  ? AppThemeHelper.accentSubLink(context)
+                                  : const Color(0xFFF59E0B),
+                              fontSize: 11.5),
+                        ),
+                        trailing: IconButton(
+                          tooltip: 'تحديث المزامنة من السحابة',
+                          icon: Icon(Icons.sync,
+                              color: AppThemeHelper.accentLink(context)),
+                          onPressed: () async {
+                            final ok = await CloudAiService.refreshSync();
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context)
+                                  .showSnackBar(SnackBar(
+                                content: Text(ok
+                                    ? '✅ تم تحديث إعدادات الذكاء الاصطناعي السحابي'
+                                    : '⚠️ تعذر الاتصال بالسحابة مؤقتاً'),
+                                backgroundColor:
+                                ok ? Colors.green : Colors.orange,
+                              ));
+                            }
+                          },
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                const SizedBox(height: 10),
+              ],
               ValueListenableBuilder<ThemeMode>(
                 valueListenable: ThemeModeService.themeModeNotifier,
                 builder: (context, mode, _) {
@@ -1958,16 +2024,39 @@ $recentHistory
               Center(
                 child: Padding(
                   padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: Text(
-                    'التدبير الإداري - الإصدار v${GitHubInAppUpdater.currentVersion}',
-                    style: TextStyle(
-                        color: AppThemeHelper.textSecondary(context),
-                        fontSize: 12),
+                  child: GestureDetector(
+                    onTap: () {
+                      _versionTapCount++;
+                      if (_versionTapCount >= 5) {
+                        _versionTapCount = 0;
+                        setState(() =>
+                        _showDeveloperAiCard = !_showDeveloperAiCard);
+                      }
+                    },
+                    onLongPress: () {
+                      setState(
+                              () => _showDeveloperAiCard = !_showDeveloperAiCard);
+                    },
+                    child: Text(
+                      'التدبير الإداري - الإصدار v${GitHubInAppUpdater.currentVersion}',
+                      style: TextStyle(
+                          color: AppThemeHelper.textSecondary(context),
+                          fontSize: 12),
+                    ),
                   ),
                 ),
               ),
             ],
-          ),
+      ),
+        ),
+              PositionedDirectional(
+                bottom: 14,
+                end: 16,
+                child: ArjanStudentRobotMascot(
+                  onTap: () => _showAiAssistantBotDialog(context),
+                ),
+              ),
+            ],
         ),
       ),
     );
@@ -3721,16 +3810,16 @@ class _MinistryHeaderGeneratorDialogState
     );
   }
 }
-class _AnimatedArjanMiniRobotBar extends StatefulWidget {
+class ArjanStudentRobotMascot extends StatefulWidget {
   final VoidCallback onTap;
-  const _AnimatedArjanMiniRobotBar({required this.onTap});
+  const ArjanStudentRobotMascot({super.key, required this.onTap});
 
   @override
-  State<_AnimatedArjanMiniRobotBar> createState() =>
-      _AnimatedArjanMiniRobotBarState();
+  State<ArjanStudentRobotMascot> createState() =>
+      _ArjanStudentRobotMascotState();
 }
 
-class _AnimatedArjanMiniRobotBarState extends State<_AnimatedArjanMiniRobotBar>
+class _ArjanStudentRobotMascotState extends State<ArjanStudentRobotMascot>
     with SingleTickerProviderStateMixin {
   late final AnimationController _ctrl;
 
@@ -3739,8 +3828,8 @@ class _AnimatedArjanMiniRobotBarState extends State<_AnimatedArjanMiniRobotBar>
     super.initState();
     _ctrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1100),
-    )..repeat(reverse: true);
+      duration: const Duration(milliseconds: 2800),
+    )..repeat();
   }
 
   @override
@@ -3752,62 +3841,293 @@ class _AnimatedArjanMiniRobotBarState extends State<_AnimatedArjanMiniRobotBar>
   @override
   Widget build(BuildContext context) {
     final bool light = AppThemeHelper.isLight(context);
-    return Container(
-      padding: const EdgeInsets.fromLTRB(14, 6, 14, 10),
-      decoration: BoxDecoration(
-        color: AppThemeHelper.surfaceAlt(context),
-        border: Border(top: BorderSide(color: AppThemeHelper.border(context))),
-      ),
-      child: InkWell(
-        onTap: widget.onTap,
-        borderRadius: BorderRadius.circular(14),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          decoration: BoxDecoration(
-            color: light ? const Color(0xFFE0F2FE) : const Color(0xFF0F2942),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: const Color(0xFF0EA5E9), width: 1.2),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              AnimatedBuilder(
-                animation: _ctrl,
-                builder: (_, child) {
-                  final bounce = -4.0 * math.sin(_ctrl.value * math.pi);
-                  final tilt = 0.14 * math.sin(_ctrl.value * math.pi * 2);
-                  return Transform.translate(
-                    offset: Offset(0, bounce),
-                    child: Transform.rotate(angle: tilt, child: child),
-                  );
-                },
-                child: Container(
-                  width: 38,
-                  height: 38,
-                  decoration: const BoxDecoration(
-                    color: Color(0xFF0EA5E9),
-                    shape: BoxShape.circle,
+    return GestureDetector(
+      onTap: widget.onTap,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: AnimatedBuilder(
+          animation: _ctrl,
+          builder: (_, __) {
+            final t = _ctrl.value;
+            final breathOffset = math.sin(t * math.pi * 2) * 3.0;
+            final bubbleOffset = math.sin(t * math.pi * 2 - 0.6) * 2.0;
+            // رمش خفيف للعينين مرة كل دورة
+            final bool isBlinking = t > 0.88 && t < 0.94;
+            final double pencilWave = math.sin(t * math.pi * 6) * 1.0;
+
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Transform.translate(
+                  offset: Offset(0, bubbleOffset),
+                  child: Container(
+                    padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: light
+                          ? const Color(0xFF1D4ED8)
+                          : const Color(0xFFFDE047),
+                      borderRadius: BorderRadius.circular(12),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Color(0x40000000),
+                          blurRadius: 6,
+                          offset: Offset(0, 2),
+                        ),
+                      ],
+                    ),
+                    child: Text(
+                      'اسألني!',
+                      style: TextStyle(
+                        color: light ? Colors.white : const Color(0xFF111827),
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
                   ),
-                  child: const Icon(Icons.smart_toy,
-                      color: Color(0xFFFDE047), size: 22),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Flexible(
-                child: Text(
-                  'مرحباً! أنا مساعد أرجان 🤖 اضغط عليّ لأشرح لك أي شيء في التطبيق',
-                  style: TextStyle(
-                    color: AppThemeHelper.textPrimary(context),
-                    fontSize: 11.8,
-                    fontWeight: FontWeight.bold,
+                const SizedBox(height: 2),
+                Transform.translate(
+                  offset: Offset(0, breathOffset),
+                  child: SizedBox(
+                    width: 78,
+                    height: 82,
+                    child: CustomPaint(
+                      painter: _StudentRobotPainter(
+                        isBlinking: isBlinking,
+                        pencilWave: pencilWave,
+                        isLight: light,
+                      ),
+                    ),
                   ),
-                  overflow: TextOverflow.ellipsis,
                 ),
-              ),
-            ],
-          ),
+              ],
+            );
+          },
         ),
       ),
     );
   }
+}
+
+class _StudentRobotPainter extends CustomPainter {
+  final bool isBlinking;
+  final double pencilWave;
+  final bool isLight;
+
+  const _StudentRobotPainter({
+    required this.isBlinking,
+    required this.pencilWave,
+    required this.isLight,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+
+    final shadowPaint = Paint()..color = const Color(0x33000000);
+    canvas.drawOval(
+      Rect.fromCenter(
+        center: Offset(w * 0.5, h * 0.94),
+        width: w * 0.58,
+        height: h * 0.08,
+      ),
+      shadowPaint,
+    );
+
+    // 1. المحفظة المدرسية خلف ظهر الروبوت
+    final bagPaint = Paint()..color = const Color(0xFFEA580C);
+    final bagDarkPaint = Paint()..color = const Color(0xFF9A3412);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(w * 0.14, h * 0.48, w * 0.22, h * 0.30),
+        const Radius.circular(6),
+      ),
+      bagPaint,
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(w * 0.14, h * 0.48, w * 0.22, h * 0.10),
+        const Radius.circular(5),
+      ),
+      bagDarkPaint,
+    );
+
+    // 2. الجسم (روبوت أبيض/سماوي لطيف)
+    final bodyPaint = Paint()..color = const Color(0xFFE0F2FE);
+    final borderPaint = Paint()
+      ..color = isLight ? const Color(0xFF0369A1) : const Color(0xFF38BDF8)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.0;
+
+    final torsoRect = RRect.fromRectAndRadius(
+      Rect.fromLTWH(w * 0.27, h * 0.48, w * 0.46, h * 0.34),
+      const Radius.circular(11),
+    );
+    canvas.drawRRect(torsoRect, bodyPaint);
+    canvas.drawRRect(torsoRect, borderPaint);
+
+    // حزام المحفظة فوق الكتف
+    final strapPaint = Paint()
+      ..color = const Color(0xFFEA580C)
+      ..strokeWidth = 3.2
+      ..strokeCap = StrokeCap.round;
+    canvas.drawLine(
+        Offset(w * 0.31, h * 0.49), Offset(w * 0.33, h * 0.69), strapPaint);
+
+    // 3. الرقبة والرأس والهوائي
+    final accentPaint = Paint()..color = const Color(0xFF0EA5E9);
+    canvas.drawLine(
+      Offset(w * 0.5, h * 0.14),
+      Offset(w * 0.5, h * 0.05),
+      Paint()
+        ..color = const Color(0xFF38BDF8)
+        ..strokeWidth = 2.4,
+    );
+    canvas.drawCircle(
+      Offset(w * 0.5, h * 0.05),
+      4.0,
+      Paint()..color = const Color(0xFFFDE047),
+    );
+
+    // أذنان جانبيتان
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(w * 0.18, h * 0.24, w * 0.08, h * 0.12),
+        const Radius.circular(4),
+      ),
+      accentPaint,
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(w * 0.74, h * 0.24, w * 0.08, h * 0.12),
+        const Radius.circular(4),
+      ),
+      accentPaint,
+    );
+
+    final headRect = RRect.fromRectAndRadius(
+      Rect.fromLTWH(w * 0.23, h * 0.14, w * 0.54, h * 0.32),
+      const Radius.circular(13),
+    );
+    canvas.drawRRect(headRect, bodyPaint);
+    canvas.drawRRect(headRect, borderPaint);
+
+    // شاشة الوجه الداكنة
+    final visorRect = RRect.fromRectAndRadius(
+      Rect.fromLTWH(w * 0.29, h * 0.20, w * 0.42, h * 0.20),
+      const Radius.circular(8),
+    );
+    canvas.drawRRect(visorRect, Paint()..color = const Color(0xFF0F172A));
+
+    // العينان مع حركة الرمش
+    final eyePaint = Paint()..color = const Color(0xFF38BDF8);
+    if (isBlinking) {
+      final blinkLine = Paint()
+        ..color = const Color(0xFF38BDF8)
+        ..strokeWidth = 2.2
+        ..strokeCap = StrokeCap.round;
+      canvas.drawLine(
+          Offset(w * 0.36, h * 0.29), Offset(w * 0.44, h * 0.29), blinkLine);
+      canvas.drawLine(
+          Offset(w * 0.56, h * 0.29), Offset(w * 0.64, h * 0.29), blinkLine);
+    } else {
+      canvas.drawCircle(Offset(w * 0.40, h * 0.28), 3.8, eyePaint);
+      canvas.drawCircle(Offset(w * 0.60, h * 0.28), 3.8, eyePaint);
+      canvas.drawCircle(
+          Offset(w * 0.415, h * 0.27), 1.4, Paint()..color = Colors.white);
+      canvas.drawCircle(
+          Offset(w * 0.615, h * 0.27), 1.4, Paint()..color = Colors.white);
+    }
+
+    // ابتسامة لطيفة
+    final smilePath = Path()
+      ..moveTo(w * 0.43, h * 0.35)
+      ..quadraticBezierTo(w * 0.50, h * 0.39, w * 0.57, h * 0.35);
+    canvas.drawPath(
+      smilePath,
+      Paint()
+        ..color = const Color(0xFF34D399)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.9
+        ..strokeCap = StrokeCap.round,
+    );
+
+    // 4. الأرجل
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(w * 0.35, h * 0.80, w * 0.11, h * 0.12),
+        const Radius.circular(4),
+      ),
+      accentPaint,
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(w * 0.54, h * 0.80, w * 0.11, h * 0.12),
+        const Radius.circular(4),
+      ),
+      accentPaint,
+    );
+
+    // 5. كتاب مفتوح أمام الروبوت
+    final bookCover = Paint()..color = const Color(0xFF1D4ED8);
+    final bookPage = Paint()..color = Colors.white;
+    final leftPage = Path()
+      ..moveTo(w * 0.50, h * 0.67)
+      ..lineTo(w * 0.28, h * 0.63)
+      ..lineTo(w * 0.28, h * 0.78)
+      ..lineTo(w * 0.50, h * 0.82)
+      ..close();
+    final rightPage = Path()
+      ..moveTo(w * 0.50, h * 0.67)
+      ..lineTo(w * 0.76, h * 0.63)
+      ..lineTo(w * 0.76, h * 0.78)
+      ..lineTo(w * 0.50, h * 0.82)
+      ..close();
+    canvas.drawPath(leftPage, bookPage);
+    canvas.drawPath(rightPage, bookPage);
+    canvas.drawPath(
+      leftPage,
+      Paint()
+        ..color = bookCover.color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6,
+    );
+    canvas.drawPath(
+      rightPage,
+      Paint()
+        ..color = bookCover.color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6,
+    );
+
+    // 6. اليد والقلم المتحرك أثناء الكتابة
+    final px = w * 0.64 + pencilWave * 4.2;
+    final py = h * 0.69 - pencilWave.abs() * 2.0;
+    canvas.drawLine(
+      Offset(px, py),
+      Offset(px + 13, py - 12),
+      Paint()
+        ..color = const Color(0xFFF59E0B)
+        ..strokeWidth = 3.8
+        ..strokeCap = StrokeCap.round,
+    );
+    canvas.drawCircle(
+      Offset(px, py),
+      1.8,
+      Paint()..color = const Color(0xFF111827),
+    );
+    canvas.drawCircle(
+      Offset(px + 6, py - 5),
+      4.5,
+      Paint()..color = const Color(0xFF38BDF8),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _StudentRobotPainter oldDelegate) =>
+      oldDelegate.isBlinking != isBlinking ||
+          oldDelegate.pencilWave != pencilWave ||
+          oldDelegate.isLight != isLight;
 }

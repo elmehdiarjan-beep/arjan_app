@@ -1436,14 +1436,8 @@ class MyApp extends StatelessWidget {
               backgroundColor: Colors.white,
             ),
             inputDecorationTheme: InputDecorationTheme(
-              filled: true,
-              fillColor: const Color(0xFFF8FAFC),
-              labelStyle:
-                  const TextStyle(color: Color(0xFF1E40AF), fontSize: 12),
-              hintStyle:
-                  const TextStyle(color: Color(0xFF64748B), fontSize: 11.5),
               border:
-                  OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+              OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
             ),
             textTheme: const TextTheme(
               bodyLarge: TextStyle(color: Color(0xFF111827)),
