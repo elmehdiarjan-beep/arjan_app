@@ -76,9 +76,11 @@ class _ForceUpdateGateState extends State<ForceUpdateGate> {
     }
   }
 
-  Future<String?> _resolveWindowsZipUrl(String fallbackUrl) async {
+  Future<String?> _resolveWindowsAssetUrl(String fallbackUrl) async {
     final trimmedFallback = fallbackUrl.trim();
-    if (trimmedFallback.toLowerCase().endsWith('.zip')) {
+    final fallbackPath =
+        (Uri.tryParse(trimmedFallback)?.path ?? trimmedFallback).toLowerCase();
+    if (fallbackPath.endsWith('.exe')) {
       return trimmedFallback;
     }
 
@@ -93,11 +95,34 @@ class _ForceUpdateGateState extends State<ForceUpdateGate> {
           final assets = decoded['assets'] as List;
           final keyLower = widget.appKey.toLowerCase();
 
-          // Exact match: <appKey>_Windows*.zip
+          // 1. Exact installer match: <appKey>_Setup*.exe
           for (final a in assets) {
             if (a is! Map) continue;
-            final name = (a['name'] ?? '').toString();
-            final nameLower = name.toLowerCase();
+            final nameLower = (a['name'] ?? '').toString().toLowerCase();
+            final dlUrl = (a['browser_download_url'] ?? '').toString().trim();
+            if (dlUrl.isNotEmpty &&
+                nameLower.startsWith('${keyLower}_setup') &&
+                nameLower.endsWith('.exe')) {
+              return dlUrl;
+            }
+          }
+
+          // 2. Any installer matching <appKey> and .exe
+          for (final a in assets) {
+            if (a is! Map) continue;
+            final nameLower = (a['name'] ?? '').toString().toLowerCase();
+            final dlUrl = (a['browser_download_url'] ?? '').toString().trim();
+            if (dlUrl.isNotEmpty &&
+                nameLower.contains(keyLower) &&
+                nameLower.endsWith('.exe')) {
+              return dlUrl;
+            }
+          }
+
+          // 3. Fallback: <appKey>_Windows*.zip
+          for (final a in assets) {
+            if (a is! Map) continue;
+            final nameLower = (a['name'] ?? '').toString().toLowerCase();
             final dlUrl = (a['browser_download_url'] ?? '').toString().trim();
             if (dlUrl.isNotEmpty &&
                 nameLower.startsWith(keyLower) &&
@@ -107,26 +132,26 @@ class _ForceUpdateGateState extends State<ForceUpdateGate> {
             }
           }
 
-          // Fallback match: any asset containing appKey and .zip
+          // 4. Fallback: any asset containing appKey and .zip
           for (final a in assets) {
             if (a is! Map) continue;
-            final name = (a['name'] ?? '').toString().toLowerCase();
+            final nameLower = (a['name'] ?? '').toString().toLowerCase();
             final dlUrl = (a['browser_download_url'] ?? '').toString().trim();
             if (dlUrl.isNotEmpty &&
-                name.contains(keyLower) &&
-                name.endsWith('.zip')) {
+                nameLower.contains(keyLower) &&
+                nameLower.endsWith('.zip')) {
               return dlUrl;
             }
           }
 
-          // Final match: any *_Windows*.zip
+          // 5. Final fallback: any *_Windows*.zip
           for (final a in assets) {
             if (a is! Map) continue;
-            final name = (a['name'] ?? '').toString().toLowerCase();
+            final nameLower = (a['name'] ?? '').toString().toLowerCase();
             final dlUrl = (a['browser_download_url'] ?? '').toString().trim();
             if (dlUrl.isNotEmpty &&
-                name.contains('windows') &&
-                name.endsWith('.zip')) {
+                nameLower.contains('windows') &&
+                nameLower.endsWith('.zip')) {
               return dlUrl;
             }
           }
@@ -155,14 +180,19 @@ class _ForceUpdateGateState extends State<ForceUpdateGate> {
     final client = http.Client();
     IOSink? sink;
     try {
-      final zipUrl = await _resolveWindowsZipUrl(fallbackUrl);
-      if (zipUrl == null || zipUrl.isEmpty) {
+      final assetUrl = await _resolveWindowsAssetUrl(fallbackUrl);
+      if (assetUrl == null || assetUrl.isEmpty) {
         throw Exception('تعذر العثور على رابط حزمة التحديث الخاصة بويندوز.');
       }
 
-      if (!zipUrl.toLowerCase().contains('.zip')) {
-        // Not a zip archive (e.g. external page or installer), open externally
-        await _openUpdateLink(zipUrl);
+      final assetPathLower =
+          (Uri.tryParse(assetUrl)?.path ?? assetUrl).toLowerCase();
+      final isInstaller = assetPathLower.endsWith('.exe');
+      final isZip = assetPathLower.endsWith('.zip');
+
+      if (!isInstaller && !isZip) {
+        // Not an installer or zip archive (e.g. external page), open externally
+        await _openUpdateLink(assetUrl);
         if (mounted) {
           setState(() {
             _isUpdating = false;
@@ -177,7 +207,9 @@ class _ForceUpdateGateState extends State<ForceUpdateGate> {
       );
       await workDir.create(recursive: true);
 
-      final zipPath = '${workDir.path}${Platform.pathSeparator}update.zip';
+      final downloadFileName = isInstaller ? 'setup.exe' : 'update.zip';
+      final downloadPath =
+          '${workDir.path}${Platform.pathSeparator}$downloadFileName';
       final extractDir = '${workDir.path}${Platform.pathSeparator}extracted';
       final psScriptPath =
           '${workDir.path}${Platform.pathSeparator}apply_update.ps1';
@@ -189,7 +221,7 @@ class _ForceUpdateGateState extends State<ForceUpdateGate> {
         });
       }
 
-      final request = http.Request('GET', Uri.parse(zipUrl));
+      final request = http.Request('GET', Uri.parse(assetUrl));
       final response = await client.send(request);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw Exception('فشل تحميل التحديث (رمز الحالة: ${response.statusCode}).');
@@ -197,8 +229,8 @@ class _ForceUpdateGateState extends State<ForceUpdateGate> {
 
       final totalBytes = response.contentLength ?? 0;
       int receivedBytes = 0;
-      final zipFile = File(zipPath);
-      sink = zipFile.openWrite();
+      final downloadedFile = File(downloadPath);
+      sink = downloadedFile.openWrite();
 
       await for (final chunk in response.stream) {
         sink.add(chunk);
@@ -236,14 +268,46 @@ class _ForceUpdateGateState extends State<ForceUpdateGate> {
           : exeName;
       final currentPid = pid;
 
-      final script = '''
+      final String script;
+      if (isInstaller) {
+        script = '''
+\$ErrorActionPreference = 'SilentlyContinue'
+\$oldPid = $currentPid
+\$exePath = '${_psSingleQuote(exePath)}'
+\$targetDir = '${_psSingleQuote(targetDir)}'
+\$workDir = '${_psSingleQuote(workDir.path)}'
+\$SetupPath = '${_psSingleQuote(downloadPath)}'
+
+# 1. Wait for current app PID to exit (up to 15s)
+for (\$i = 0; \$i -lt 60; \$i++) {
+  \$p = Get-Process -Id \$oldPid -ErrorAction SilentlyContinue
+  if (-not \$p) { break }
+  Start-Sleep -Milliseconds 250
+}
+
+# 2. Run Inno Setup installer silently
+if (Test-Path -LiteralPath \$SetupPath) {
+  Start-Process -FilePath \$SetupPath -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS' -Wait
+}
+
+# 3. Clean up temporary installer and working folder
+Remove-Item -LiteralPath \$SetupPath -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath \$workDir -Recurse -Force -ErrorAction SilentlyContinue
+
+# 4. Relaunch updated executable cleanly
+if (Test-Path -LiteralPath \$exePath) {
+  Start-Process -FilePath \$exePath -WorkingDirectory \$targetDir
+}
+''';
+      } else {
+        script = '''
 \$ErrorActionPreference = 'SilentlyContinue'
 \$oldPid = $currentPid
 \$exePath = '${_psSingleQuote(exePath)}'
 \$exeProcName = '${_psSingleQuote(exeProcessName)}'
 \$targetDir = '${_psSingleQuote(targetDir)}'
 \$workDir = '${_psSingleQuote(workDir.path)}'
-\$zipPath = '${_psSingleQuote(zipPath)}'
+\$zipPath = '${_psSingleQuote(downloadPath)}'
 \$extractDir = '${_psSingleQuote(extractDir)}'
 
 # 1. Wait for current app PID to exit (up to 15s)
@@ -296,6 +360,7 @@ if (Test-Path -LiteralPath \$exePath) {
   Start-Process -FilePath \$exePath -WorkingDirectory \$targetDir
 }
 ''';
+      }
 
       // Write PowerShell script with UTF-8 BOM so PowerShell 5.1 supports Arabic folder paths
       final bom = <int>[0xEF, 0xBB, 0xBF];

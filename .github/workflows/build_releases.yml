@@ -1,4 +1,4 @@
-﻿name: Build iOS Releases (All Apps)
+﻿name: Build iOS & Windows Releases (All Apps)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag to upload IPA files to (optional)'
+        description: 'Release tag to upload release files to (optional)'
         required: false
         type: string
 
@@ -147,9 +147,158 @@ jobs:
           APP="${{ matrix.app }}"
           IPA="${APP}_ios.ipa"
           if [ -f "$IPA" ]; then
-            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-              gh release upload "$RELEASE_TAG" "$IPA" --clobber
-            else
-              gh release create "$RELEASE_TAG" "$IPA" --title "Release $RELEASE_TAG" --generate-notes
-            fi
+            for attempt in 1 2 3; do
+              if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+                gh release upload "$RELEASE_TAG" "$IPA" --clobber && break
+              else
+                gh release create "$RELEASE_TAG" "$IPA" --title "Release $RELEASE_TAG" --generate-notes && break
+              fi
+              sleep 3
+            done
           fi
+
+  build_windows_all:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app:
+          - arjan_idari_erp
+          - arjan_madrassi_app
+          - arjan_parent_app
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect app directory layout
+        id: layout
+        shell: pwsh
+        run: |
+          $app = "${{ matrix.app }}"
+          if ((Test-Path "$app") -and (Test-Path "$app/pubspec.yaml")) {
+            "exists=true" >> $env:GITHUB_OUTPUT
+            "workdir=$app" >> $env:GITHUB_OUTPUT
+          } elseif (($app -eq "arjan_idari_erp") -and (Test-Path "pubspec.yaml")) {
+            "exists=true" >> $env:GITHUB_OUTPUT
+            "workdir=." >> $env:GITHUB_OUTPUT
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+            "workdir=$app" >> $env:GITHUB_OUTPUT
+            Write-Host "::warning::Directory '$app' not found in repository. Skipping Windows build for $app without failing other apps."
+          }
+
+      - name: Setup Flutter
+        if: steps.layout.outputs.exists == 'true'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Ensure Windows Platform Exists
+        if: steps.layout.outputs.exists == 'true'
+        working-directory: ${{ steps.layout.outputs.workdir }}
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "windows")) {
+            flutter create --platforms=windows .
+          }
+
+      - name: Restore Missing Firebase Config Safely
+        if: steps.layout.outputs.exists == 'true'
+        working-directory: ${{ steps.layout.outputs.workdir }}
+        shell: pwsh
+        env:
+          FIREBASE_OPTIONS_IDARI: ${{ secrets.FIREBASE_OPTIONS_DART_IDARI }}
+          FIREBASE_OPTIONS_MADRASSI: ${{ secrets.FIREBASE_OPTIONS_DART_MADRASSI }}
+          FIREBASE_OPTIONS_PARENT: ${{ secrets.FIREBASE_OPTIONS_DART_PARENT }}
+        run: |
+          $app = "${{ matrix.app }}"
+          $optsB64 = switch ($app) {
+            "arjan_idari_erp" { $env:FIREBASE_OPTIONS_IDARI }
+            "arjan_madrassi_app" { $env:FIREBASE_OPTIONS_MADRASSI }
+            "arjan_parent_app" { $env:FIREBASE_OPTIONS_PARENT }
+          }
+          if (-not (Test-Path "lib/firebase_options.dart")) {
+            if (-not [string]::IsNullOrWhiteSpace($optsB64)) {
+              $bytes = [Convert]::FromBase64String($optsB64.Trim())
+              [System.IO.File]::WriteAllBytes((Join-Path (Get-Location) "lib/firebase_options.dart"), $bytes)
+              Write-Host "Restored lib/firebase_options.dart from GitHub Secret."
+            } else {
+              Write-Host "::warning::lib/firebase_options.dart missing for $app (no secret set)."
+            }
+          }
+
+      - name: Get dependencies
+        if: steps.layout.outputs.exists == 'true'
+        working-directory: ${{ steps.layout.outputs.workdir }}
+        run: flutter pub get
+
+      - name: Build Windows Release
+        if: steps.layout.outputs.exists == 'true'
+        working-directory: ${{ steps.layout.outputs.workdir }}
+        run: flutter build windows --release
+
+      - name: Ensure Inno Setup is installed
+        if: steps.layout.outputs.exists == 'true'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6"
+            if (-not (Test-Path "$defaultPath\ISCC.exe")) {
+              choco install innosetup -y --no-progress
+            }
+            if (Test-Path "$defaultPath\ISCC.exe") {
+              $defaultPath >> $env:GITHUB_PATH
+            }
+          }
+
+      - name: Compile Inno Setup Installer
+        if: steps.layout.outputs.exists == 'true'
+        working-directory: ${{ steps.layout.outputs.workdir }}
+        shell: pwsh
+        run: |
+          $app = "${{ matrix.app }}"
+          $tag = $env:RELEASE_TAG
+          $ver = $tag.TrimStart('v')
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "2.1.0" }
+          $outBase = "${app}_Setup_${tag}"
+          $exeName = "${outBase}.exe"
+          if (Test-Path $exeName) { Remove-Item $exeName -Force }
+          iscc "/DAppVersion=$ver" "/DOutputBaseFilename=$outBase" "windows_installer.iss"
+          if (-not (Test-Path $exeName)) {
+            throw "Expected installer '$exeName' was not created."
+          }
+          Get-Item $exeName | Select-Object Name, Length
+
+      - name: Upload Windows Artifact
+        if: steps.layout.outputs.exists == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.app }}
+          path: ${{ steps.layout.outputs.workdir }}/${{ matrix.app }}_Setup_${{ env.RELEASE_TAG }}.exe
+          if-no-files-found: warn
+
+      - name: Upload Installer to GitHub Release
+        if: steps.layout.outputs.exists == 'true' && (startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != '')
+        continue-on-error: true
+        working-directory: ${{ steps.layout.outputs.workdir }}
+        shell: pwsh
+        run: |
+          $app = "${{ matrix.app }}"
+          $tag = $env:RELEASE_TAG
+          $installer = "${app}_Setup_${tag}.exe"
+          if (Test-Path $installer) {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              gh release view $tag *> $null
+              if ($LASTEXITCODE -eq 0) {
+                gh release upload $tag $installer --clobber
+                if ($LASTEXITCODE -eq 0) { break }
+              } else {
+                gh release create $tag $installer --title "Release $tag" --generate-notes
+                if ($LASTEXITCODE -eq 0) { break }
+              }
+              Start-Sleep -Seconds 3
+            }
+          }
