@@ -46,8 +46,11 @@ try:
 except Exception:
     generate_admission_permit_pdf = None
 
-sys.stdout.reconfigure(encoding="utf-8")
-sys.stderr.reconfigure(encoding="utf-8")
+if getattr(sys.stdout, "reconfigure", None):
+    sys.stdout.reconfigure(encoding="utf-8")
+if getattr(sys.stderr, "reconfigure", None):
+    sys.stderr.reconfigure(encoding="utf-8")
+
 
 _CACHE = {
     "excel_path": None,
