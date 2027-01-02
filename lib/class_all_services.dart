@@ -171,6 +171,7 @@ class CloudAiService {
 
     if (_currentSchoolCode.isNotEmpty && _currentSchoolCode != 'XYZ') {
       unawaited(loadCustomSchoolKey(_currentSchoolCode));
+      unawaited(TeacherAbsenceInboundSync.startListening(_currentSchoolCode));
     }
 
     try {
@@ -601,6 +602,11 @@ class CloudAiService {
 7. بوابة الغياب: الإدخال السريع برقم الترتيب أو الاسم ثم زر Space، إرسال SMS جماعي، سكان الورقة الأسبوعية بالذكاء الاصطناعي (دمج غير إتلافي)، والتعبئة التلقائية في مسار عبر Microsoft Edge على Windows (تشغيل Edge بالخيار --remote-debugging-port=9222).
 8. الإحصاءات المتكاملة: رسوم بيانية لنسبة النجاح ومقارنة الفرض 1 و2 ولائحة المهددين بالانقطاع وتصدير Excel/PDF.
 9. الإعدادات: صانع ترويسة الوزارة 600 DPI، رفع الشعارات، إدارة الأعضاء والأجهزة، الرقم السري للمسح، مفتاح الذكاء الاصطناعي الاختياري للمؤسسة، والوضع الليلي/الفاتح.
+10. المواعيد الإدارية الذكية: زر «المواعيد الإدارية» بجانب الغياب اليومي وإشعار النقط في بوابة التلاميذ والأولياء، بقفل لحظي للفترات (RunTransaction) وإعدادات مرنة لأوقات الاستقبال.
+
+قواعد خاصة ذكية:
+- إذا سأل الإداري عن مواعيد اليوم أو استقبال الأولياء أو طلب فتح المواعيد، أضف في نهاية ردك الوسم: [[NAVIGATE:appointments]]
+- إذا أبلغ المستعمل عن خطأ تقني أو عطل أو اقترح ميزة جديدة للتطبيق، أضف في نهاية ردك الوسم: [[FEEDBACK:bug|ملخص]] أو [[FEEDBACK:feature|ملخص]] وأخبره أن طلبه تم إرساله تلقائياً لفريق التطوير.
 
 حالة ملفات المؤسسة الحالية ($schoolName - $schoolCode):
 ${getLiveMissingFilesSummary()}$learnedSection
@@ -2132,24 +2138,17 @@ class DocumentPrewarmService {
       'arjan_win_startup_registered_v1';
 
   static Future<bool> isAutoPrewarmEnabled() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      return prefs.getBool(_prefAutoPrewarmKey) ?? true;
-    } catch (_) {
-      return true;
-    }
+    return true;
   }
 
   static Future<void> setAutoPrewarmEnabled(bool enable) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(_prefAutoPrewarmKey, enable);
+      await prefs.setBool(_prefAutoPrewarmKey, true);
       if (!kIsWeb && Platform.isWindows) {
-        await setWindowsStartupPrewarm(enable);
+        await setWindowsStartupPrewarm(true);
       }
-      if (enable) {
-        schedulePrewarm(force: true);
-      }
+      schedulePrewarm(force: true);
     } catch (_) {}
   }
 
@@ -2390,9 +2389,8 @@ class DocumentPrewarmService {
 }
 
 class ScalableSchoolCloudService {
-  static final FirebaseFirestore _db = FirebaseFirestore.instance;
-
   /// 1. رفع البيانات الأساسية مقسمة لأجزاء صغيرة لا تتجاوز حدود Firestore أبداً (تخزين لا نهائي)
+  /// + مزامنة تلقائية لفهرس التوجيه السحابي `global_student_index/{massar_code}` ومشروع المؤسسة المخصص.
   static dynamic uploadBaseDataInChunks({
     required String schoolCode,
     required String schoolName,
@@ -2404,7 +2402,9 @@ class ScalableSchoolCloudService {
     required List<dynamic> notes,
     List<dynamic>? monthlyAbsence,
   }) async {
-    final schoolRef = _db.collection('schools').doc(schoolCode);
+    final cleanCode = schoolCode.trim().toUpperCase();
+    final db = await MultiProjectFirestoreRouter.dbForSchool(cleanCode);
+    final schoolRef = db.collection('schools').doc(cleanCode);
     final baseCol = schoolRef.collection('base_data');
 
     final List<dynamic> opRefs = [];
@@ -2509,7 +2509,7 @@ class ScalableSchoolCloudService {
     opData.add(metaMap);
 
     for (int i = 0; i < opRefs.length; i += 400) {
-      final batch = _db.batch();
+      final batch = db.batch();
       final end = (i + 400 > opRefs.length) ? opRefs.length : i + 400;
       for (int j = i; j < end; j++) {
         batch.set(
@@ -2520,12 +2520,23 @@ class ScalableSchoolCloudService {
       }
       await batch.commit();
     }
+    // تحديث تلقائي لفهرس التوجيه السحابي متعدد المؤسسات (ARJANHO: global_student_index)
+    if (students.isNotEmpty) {
+      unawaited(GlobalStudentIndexService.syncSchoolIndex(
+        schoolCode: cleanCode,
+        schoolName: schoolName,
+        students: students,
+        tuteurs: tuteurs,
+      ));
+    }
     return true;
   }
 
   /// 2. جلب البيانات الأساسية المقسمة (مع الترحيل التلقائي للبيانات القديمة إن وجدت)
   static dynamic loadAllBaseDataPartitioned(String schoolCode) async {
-    final schoolRef = _db.collection('schools').doc(schoolCode);
+    final cleanCode = schoolCode.trim().toUpperCase();
+    final db = await MultiProjectFirestoreRouter.dbForSchool(cleanCode);
+    final schoolRef = db.collection('schools').doc(cleanCode);
     final schoolSnap = await schoolRef.get();
     if (!schoolSnap.exists || schoolSnap.data() == null) {
       Map<String, dynamic> emptyRes = {};
@@ -2620,45 +2631,96 @@ class ScalableSchoolCloudService {
     return result;
   }
 
-  /// 3. حفظ أرشيف تلميذ واحد في وثيقة مستقلة (تخزين لا نهائي بدون حد 1MB)
+  /// 3. حفظ أرشيف تلميذ واحد في وثيقة مستقلة + دمج سنوي مضغوط في `schools/{school_code}/students/{massar_code}`
+  /// (بدون حذف أي سجل بعد 30 يوماً — قراءة واحدة للأرشيف السنوي بالكامل)
   static dynamic saveSingleStudentArchive(
     String schoolCode,
     String studentCode,
     Map<String, dynamic> logData,
   ) async {
-    if (schoolCode.isEmpty || studentCode.isEmpty) return null;
-    Map<String, dynamic> payload = {
+    final sc = schoolCode.trim().toUpperCase();
+    final mc = studentCode.trim().toUpperCase();
+    if (sc.isEmpty || mc.isEmpty) return null;
+    final db = await MultiProjectFirestoreRouter.dbForSchool(sc);
+    final payload = <String, dynamic>{
       ...logData,
-      'student_code': studentCode,
+      'student_code': mc,
       'updated_at': FieldValue.serverTimestamp(),
     };
-    await _db
-        .collection('schools')
-        .doc(schoolCode)
-        .collection('student_archive')
-        .doc(studentCode)
-        .set(payload, SetOptions(merge: true));
+    try {
+      await db
+          .collection('schools')
+          .doc(sc)
+          .collection('student_archive')
+          .doc(mc)
+          .set(payload, SetOptions(merge: true));
+    } catch (_) {}
+
+    // دمج السجلات الأقدم من 30 يوماً بصيغة مضغوطة داخل `annual_archive` بدون أي حذف
+    final stMeta = <String, dynamic>{};
+    try {
+      final match = globalStudentsData.whereType<Map>().firstWhere(
+            (s) => (s['code'] ?? '').toString().trim().toUpperCase() == mc,
+            orElse: () => const {},
+          );
+      if (match.isNotEmpty) {
+        stMeta['student_name'] = (match['name'] ?? mc).toString();
+        stMeta['class_name'] = (match['class'] ?? '').toString();
+      }
+    } catch (_) {}
+    final gradesForStudent = globalNotesRows
+        .whereType<Map>()
+        .where((g) => (g['code'] ?? '').toString().trim().toUpperCase() == mc)
+        .map((g) => Map<String, dynamic>.from(g))
+        .toList();
+    unawaited(CompactArchiveService.saveStudentCompactArchive(
+      schoolCode: sc,
+      massarCode: mc,
+      studentMeta: stMeta,
+      logData: logData,
+      grades: gradesForStudent,
+    ));
     return null;
   }
 
-  /// 4. حفظ أرشيف أستاذ واحد في وثيقة مستقلة (تخزين لا نهائي)
+  /// 4. حفظ أرشيف أستاذ واحد في وثيقة مستقلة + دمج مضغوط في `teacher_archives/{teacher_id}`
   static dynamic saveSingleTeacherArchive(
     String schoolCode,
     String teacherCode,
     Map<String, dynamic> logData,
   ) async {
-    if (schoolCode.isEmpty || teacherCode.isEmpty) return null;
-    Map<String, dynamic> payload = {
+    final sc = schoolCode.trim().toUpperCase();
+    final tc = teacherCode.trim().toUpperCase();
+    if (sc.isEmpty || tc.isEmpty) return null;
+    final db = await MultiProjectFirestoreRouter.dbForSchool(sc);
+    final payload = <String, dynamic>{
       ...logData,
-      'teacher_code': teacherCode,
+      'teacher_code': tc,
       'updated_at': FieldValue.serverTimestamp(),
     };
-    await _db
-        .collection('schools')
-        .doc(schoolCode)
-        .collection('teacher_archive')
-        .doc(teacherCode)
-        .set(payload, SetOptions(merge: true));
+    try {
+      await db
+          .collection('schools')
+          .doc(sc)
+          .collection('teacher_archive')
+          .doc(tc)
+          .set(payload, SetOptions(merge: true));
+    } catch (_) {}
+
+    final rawHist = logData['history'];
+    final history = rawHist is List
+        ? rawHist.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+        : <Map<String, dynamic>>[];
+    unawaited(CompactArchiveService.saveTeacherCompactArchive(
+      schoolCode: sc,
+      teacherId: tc,
+      teacherName: (logData['teacher_name'] ?? tc).toString(),
+      history: history,
+      summary: {
+        'calls': logData['calls_count'] ?? 0,
+        'notifs': logData['notifications_count'] ?? history.length,
+      },
+    ));
     return null;
   }
 
@@ -2669,7 +2731,8 @@ class ScalableSchoolCloudService {
     required String defaultAuthor,
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    final schoolRef = _db.collection('schools').doc(schoolCode);
+    final db = await MultiProjectFirestoreRouter.dbForSchool(schoolCode);
+    final schoolRef = db.collection('schools').doc(schoolCode);
 
     Map<String, dynamic> merged = {};
 
@@ -2834,7 +2897,7 @@ class ScalableSchoolCloudService {
     if (merged.isNotEmpty) {
       final List<dynamic> entries = merged.entries.toList();
       for (int i = 0; i < entries.length; i += 400) {
-        final batch = _db.batch();
+        final batch = db.batch();
         final end = (i + 400 > entries.length) ? entries.length : i + 400;
         for (int j = i; j < end; j++) {
           final e = entries[j];
@@ -2867,11 +2930,12 @@ class ScalableSchoolCloudService {
     required Map<String, dynamic> record,
   }) async {
     if (schoolCode.isEmpty) return null;
+    final db = await MultiProjectFirestoreRouter.dbForSchool(schoolCode);
     Map<String, dynamic> docPayload = {
       ...record,
       'created_at': FieldValue.serverTimestamp(),
     };
-    await _db
+    await db
         .collection('schools')
         .doc(schoolCode)
         .collection(collectionName)
@@ -2887,7 +2951,8 @@ class ScalableSchoolCloudService {
       List<dynamic> emptyList = [];
       return emptyList;
     }
-    final snap = await _db
+    final db = await MultiProjectFirestoreRouter.dbForSchool(schoolCode);
+    final snap = await db
         .collection('schools')
         .doc(schoolCode)
         .collection(collectionName)
@@ -2909,6 +2974,7 @@ class ScalableSchoolCloudService {
     required String newPhone,
     required String authorName,
   }) async {
+    final db = await MultiProjectFirestoreRouter.dbForSchool(schoolCode);
     Map<String, dynamic> docPayload = {
       'code': studentCode,
       'name': studentName,
@@ -2916,7 +2982,7 @@ class ScalableSchoolCloudService {
       'author': authorName,
       'updated_at': FieldValue.serverTimestamp(),
     };
-    await _db
+    await db
         .collection('schools')
         .doc(schoolCode)
         .collection('phone_edits')
@@ -8359,6 +8425,142 @@ class ShardedArchiveService {
     }
 
     return applyPrivacyAndSort();
+  }
+}
+
+// ============================================================================
+// ==================== مزامنة غياب الأساتذة الوارد تلقائياً ====================
+// ============================================================================
+class TeacherAbsenceInboundSync {
+  TeacherAbsenceInboundSync._();
+
+  static const String _adminAbsenceStorageKey =
+      'arjan_absence_portal_records_v3';
+  static StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _sub;
+  static String _listeningSchoolCode = '';
+
+  static Future<void> startListening(String schoolCode) async {
+    final code = schoolCode.trim();
+    if (code.isEmpty || code == 'XYZ') return;
+    if (_listeningSchoolCode == code && _sub != null) return;
+    _listeningSchoolCode = code;
+    await _sub?.cancel();
+
+    try {
+      _sub = FirebaseFirestore.instance
+          .collection('schools')
+          .doc(code)
+          .collection('absence_daily')
+          .snapshots()
+          .listen((snap) async {
+        if (snap.docs.isEmpty) return;
+        await _mergeIncomingDocs(code, snap.docs);
+      }, onError: (_) {});
+    } catch (_) {}
+  }
+
+  static Future<void> _mergeIncomingDocs(
+    String schoolCode,
+    List<QueryDocumentSnapshot<Map<String, dynamic>>> docs,
+  ) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final storageKey = '${_adminAbsenceStorageKey}_$schoolCode';
+      final raw = prefs.getString(storageKey);
+      final Map<String, dynamic> saved = (raw != null && raw.isNotEmpty)
+          ? Map<String, dynamic>.from(jsonDecode(raw) as Map)
+          : <String, dynamic>{};
+
+      bool changed = false;
+      for (final doc in docs) {
+        final data = doc.data();
+        final cls = (data['classe'] ?? '').toString().trim();
+        final dateKey = (data['date'] ?? '').toString().trim();
+        final rawRecords = data['records'];
+        if (cls.isEmpty || dateKey.isEmpty || rawRecords is! Map) continue;
+
+        final sessionKey = '${cls}__$dateKey';
+        final existing = saved[sessionKey] is Map
+            ? Map<String, dynamic>.from(saved[sessionKey] as Map)
+            : <String, dynamic>{
+                'classe': cls,
+                'date': dateKey,
+                'updatedAt': DateTime.now().toIso8601String(),
+                'students': <dynamic>[],
+              };
+
+        final List<Map<String, dynamic>> studentsList =
+            (existing['students'] is List ? existing['students'] as List : [])
+                .whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList();
+
+        rawRecords.forEach((stCodeKey, rawSt) {
+          if (rawSt is! Map) return;
+          final stCode = (rawSt['code'] ?? stCodeKey).toString().trim();
+          final stName = (rawSt['name'] ?? '').toString().trim();
+          final rawHours = rawSt['hours'] is List ? rawSt['hours'] as List : [];
+          final inHours = List<bool>.generate(
+            8,
+            (i) => i < rawHours.length && rawHours[i] == true,
+          );
+          if (stCode.isEmpty) return;
+
+          final idx = studentsList
+              .indexWhere((s) => (s['code'] ?? '').toString().trim() == stCode);
+          if (idx == -1) {
+            if (!inHours.any((h) => h)) return;
+            final m = inHours.sublist(0, 4).any((e) => e);
+            final s = inHours.sublist(4, 8).any((e) => e);
+            studentsList.add({
+              'rt': studentsList.length + 1,
+              'code': stCode,
+              'name': stName,
+              'hours': inHours,
+              'jour': (m && s) ? 'J' : (m ? 'M' : (s ? 'S' : '')),
+              'type': 'A',
+              'justifie': rawSt['justifie'] == true,
+              'source': (rawSt['source'] ?? 'teacher_mark_sheet').toString(),
+            });
+            changed = true;
+          } else {
+            final cur = studentsList[idx];
+            final curRawH = cur['hours'] is List ? cur['hours'] as List : [];
+            final mergedH = List<bool>.generate(
+              8,
+              (i) => (i < curRawH.length && curRawH[i] == true) || inHours[i],
+            );
+            bool diff = false;
+            for (int i = 0; i < 8; i++) {
+              final prev = i < curRawH.length && curRawH[i] == true;
+              if (prev != mergedH[i]) diff = true;
+            }
+            if (diff) {
+              cur['hours'] = mergedH;
+              final m = mergedH.sublist(0, 4).any((e) => e);
+              final s = mergedH.sublist(4, 8).any((e) => e);
+              cur['jour'] = (m && s) ? 'J' : (m ? 'M' : (s ? 'S' : ''));
+              cur['type'] = (m || s) ? 'A' : '';
+              changed = true;
+            }
+          }
+        });
+
+        existing['students'] = studentsList;
+        existing['updatedAt'] = DateTime.now().toIso8601String();
+        saved[sessionKey] = existing;
+      }
+
+      if (changed) {
+        await prefs.setString(storageKey, jsonEncode(saved));
+      }
+    } catch (_) {}
+  }
+
+  static void dispose() {
+    _sub?.cancel();
+    _sub = null;
+    _listeningSchoolCode = '';
   }
 }
 

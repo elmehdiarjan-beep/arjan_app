@@ -11,6 +11,7 @@ class _ActivationWrapperState extends State<ActivationWrapper> {
   bool _isActivated = false;
   bool _isLoading = true;
   StreamSubscription<DocumentSnapshot>? _deviceSubscription;
+  StreamSubscription<DocumentSnapshot>? _registrySubscription;
 
   @override
   void initState() {
@@ -21,6 +22,7 @@ class _ActivationWrapperState extends State<ActivationWrapper> {
   @override
   void dispose() {
     _deviceSubscription?.cancel();
+    _registrySubscription?.cancel();
     super.dispose();
   }
 
@@ -52,9 +54,61 @@ class _ActivationWrapperState extends State<ActivationWrapper> {
 
   Future<void> _checkCloudActivation() async {
     final prefs = await SharedPreferences.getInstance();
+    final pendingSchool =
+        (prefs.getString(SchoolDeviceAccessService.pendingJoinPrefsKey) ?? '')
+            .trim()
+            .toUpperCase();
     String schoolCode =
         (prefs.getString('school_code') ?? '').trim().toUpperCase();
     String currentDeviceId = await _getUniqueDeviceId(prefs);
+
+    // 0. إذا كان الجهاز ينتظر موافقة المشرف الرئيسي على طلب تغيير رمز المؤسسة
+    if (pendingSchool.isNotEmpty) {
+      try {
+        final regData =
+            await SchoolDeviceAccessService.getRegistryData(pendingSchool);
+        final legacyDev = await FirebaseFirestore.instance
+            .collection('schools')
+            .doc(pendingSchool)
+            .collection('devices')
+            .doc(currentDeviceId)
+            .get();
+        final legacyApproved = legacyDev.exists &&
+            (legacyDev.data()?['status'] == 'approved' ||
+                legacyDev.data()?['is_master'] == true);
+
+        if (SchoolDeviceAccessService.isOwnerOrAllowedInMap(
+                regData, currentDeviceId) ||
+            legacyApproved) {
+          await prefs.remove(SchoolDeviceAccessService.pendingJoinPrefsKey);
+          await prefs.setString('school_code', pendingSchool);
+          await prefs.setBool('is_app_activated', true);
+          await prefs.setBool(
+              'is_master_device_$pendingSchool',
+              SchoolDeviceAccessService.isOwnerInMap(
+                  regData, currentDeviceId));
+          schoolCode = pendingSchool;
+        } else {
+          // ما زال الطلب معلقاً → منع الوصول لبيانات المؤسسة المشتركة
+          await prefs.setBool('is_app_activated', false);
+          if (mounted) {
+            setState(() {
+              _isActivated = false;
+              _isLoading = false;
+            });
+          }
+          return;
+        }
+      } catch (_) {
+        if (mounted) {
+          setState(() {
+            _isActivated = false;
+            _isLoading = false;
+          });
+        }
+        return;
+      }
+    }
 
     // 1. استرجاع التفعيل تلقائياً من السحابة إذا مُسحت بيانات التطبيق
     if (schoolCode.isEmpty) {
@@ -88,19 +142,24 @@ class _ActivationWrapperState extends State<ActivationWrapper> {
       } catch (_) {}
     }
 
-    // 2. التحقق اللحظي من حالة الجهاز في Firestore
+    // 2. التحقق اللحظي من حالة الجهاز في Firestore (schools + attadbir)
     if (schoolCode.isNotEmpty) {
       try {
-        _deviceSubscription = FirebaseFirestore.instance
-            .collection('schools')
-            .doc(schoolCode)
-            .collection('devices')
-            .doc(currentDeviceId)
-            .snapshots()
-            .listen((deviceDoc) async {
-          if (deviceDoc.exists &&
-              (deviceDoc.data()?['status'] == 'approved' ||
-                  deviceDoc.data()?['is_master'] == true)) {
+        bool lastLegacyApproved = false;
+        bool lastRegExists = false;
+        bool lastRegApproved = false;
+        bool lastRegInactive = false;
+        bool lastRegPending = false;
+        bool hasLegacyUpdate = false;
+        bool hasRegUpdate = false;
+
+        Future<void> evaluateAccess() async {
+          if (!hasLegacyUpdate && !hasRegUpdate) return;
+          final bool allowed = !lastRegInactive &&
+              !lastRegPending &&
+              ((hasRegUpdate && lastRegExists && lastRegApproved) ||
+                  lastLegacyApproved);
+          if (allowed) {
             await prefs.setBool('is_app_activated', true);
             await prefs.setString('school_code', schoolCode);
             if (mounted) {
@@ -109,22 +168,62 @@ class _ActivationWrapperState extends State<ActivationWrapper> {
                 _isLoading = false;
               });
             }
-          } else {
+          } else if (hasLegacyUpdate && hasRegUpdate) {
             await prefs.remove('is_app_activated');
-            await prefs.remove('school_code');
-
+            if (lastRegPending) {
+              await prefs.setString(
+                  SchoolDeviceAccessService.pendingJoinPrefsKey, schoolCode);
+            } else {
+              await prefs.remove('school_code');
+            }
             if (mounted) {
               setState(() {
                 _isActivated = false;
                 _isLoading = false;
               });
-
               Navigator.of(context).pushAndRemoveUntil(
                 MaterialPageRoute(builder: (context) => const ActivationPage()),
                 (route) => false,
               );
             }
           }
+        }
+
+        _registrySubscription =
+            SchoolDeviceAccessService.watchRegistryDoc(schoolCode).listen(
+          (regDoc) async {
+            hasRegUpdate = true;
+            lastRegExists = regDoc.exists && regDoc.data() != null;
+            final data = regDoc.data();
+            lastRegInactive = data != null && data['isActive'] == false;
+            lastRegPending =
+                SchoolDeviceAccessService.isPendingInMap(data, currentDeviceId);
+            lastRegApproved = SchoolDeviceAccessService.isOwnerOrAllowedInMap(
+                data, currentDeviceId);
+            if (lastRegExists &&
+                SchoolDeviceAccessService.isOwnerInMap(data, currentDeviceId)) {
+              await prefs.setBool('is_master_device_$schoolCode', true);
+            }
+            await evaluateAccess();
+          },
+          onError: (_) async {
+            hasRegUpdate = true;
+            await evaluateAccess();
+          },
+        );
+
+        _deviceSubscription = FirebaseFirestore.instance
+            .collection('schools')
+            .doc(schoolCode)
+            .collection('devices')
+            .doc(currentDeviceId)
+            .snapshots()
+            .listen((deviceDoc) async {
+          hasLegacyUpdate = true;
+          lastLegacyApproved = deviceDoc.exists &&
+              (deviceDoc.data()?['status'] == 'approved' ||
+                  deviceDoc.data()?['is_master'] == true);
+          await evaluateAccess();
         }, onError: (error) async {
           bool localActivated = prefs.getBool('is_app_activated') ?? false;
           if (mounted) {
@@ -186,16 +285,40 @@ class _ActivationPageState extends State<ActivationPage> {
   String _deviceId = 'جاري الجلب...';
   bool _isChecking = false;
   StreamSubscription<DocumentSnapshot>? _approvalListener;
+  StreamSubscription<DocumentSnapshot>? _registryApprovalListener;
 
   @override
   void initState() {
     super.initState();
-    _getDeviceUniqueId();
+    _getDeviceUniqueId().then((_) => _restorePendingJoinState());
+  }
+
+  Future<void> _restorePendingJoinState() async {
+    final prefs = await SharedPreferences.getInstance();
+    final pendingSchool =
+        (prefs.getString(SchoolDeviceAccessService.pendingJoinPrefsKey) ?? '')
+            .trim()
+            .toUpperCase();
+    if (pendingSchool.isEmpty || !mounted) return;
+    final savedName = prefs.getString('admin_name') ?? '';
+    final savedPhone = prefs.getString('admin_phone') ?? '';
+    setState(() {
+      _schoolCodeController.text = pendingSchool;
+      if (_adminNameController.text.isEmpty && savedName.isNotEmpty) {
+        _adminNameController.text = savedName;
+      }
+      if (_phoneController.text.isEmpty && savedPhone.isNotEmpty) {
+        _phoneController.text = savedPhone;
+      }
+      _errorMessage = '⏳ ${SchoolDeviceAccessService.kPendingJoinMessage}';
+    });
+    _startListeningForApproval(pendingSchool, savedName, savedPhone);
   }
 
   @override
   void dispose() {
     _approvalListener?.cancel();
+    _registryApprovalListener?.cancel();
     _codeController.dispose();
     _phoneController.dispose();
     _schoolCodeController.dispose();
@@ -265,12 +388,19 @@ class _ActivationPageState extends State<ActivationPage> {
     required String schoolCode,
     required String adminName,
     required String adminPhone,
+    bool? isOwner,
   }) async {
     _approvalListener?.cancel();
+    _registryApprovalListener?.cancel();
     final prefs = await SharedPreferences.getInstance();
+    final cleanCode = schoolCode.trim().toUpperCase();
 
+    await prefs.remove(SchoolDeviceAccessService.pendingJoinPrefsKey);
     await prefs.setBool('is_app_activated', true);
-    await prefs.setString('school_code', schoolCode.trim().toUpperCase());
+    await prefs.setString('school_code', cleanCode);
+    if (isOwner != null) {
+      await prefs.setBool('is_master_device_$cleanCode', isOwner);
+    }
     if (adminName.trim().isNotEmpty) {
       await prefs.setString('admin_name', adminName.trim());
     }
@@ -294,10 +424,13 @@ class _ActivationPageState extends State<ActivationPage> {
     );
   }
 
-  // الاستماع اللحظي لموافقة المشرف الرئيسي بمجرد إرسال الطلب
+  // الاستماع اللحظي لموافقة المشرف الرئيسي بمجرد إرسال الطلب (schools + attadbir)
   void _startListeningForApproval(
       String cleanSchoolCode, String fallbackName, String fallbackPhone) {
     _approvalListener?.cancel();
+    _registryApprovalListener?.cancel();
+    bool entering = false;
+
     _approvalListener = FirebaseFirestore.instance
         .collection('schools')
         .doc(cleanSchoolCode)
@@ -305,12 +438,13 @@ class _ActivationPageState extends State<ActivationPage> {
         .doc(_deviceId)
         .snapshots()
         .listen((docSnapshot) async {
-      if (!docSnapshot.exists || !mounted) return;
+      if (entering || !docSnapshot.exists || !mounted) return;
       final data = docSnapshot.data() ?? {};
       final String status = (data['status'] ?? 'pending').toString();
       final bool isMaster = data['is_master'] == true;
 
       if (status == 'approved' || isMaster) {
+        entering = true;
         final String cloudName =
             (data['admin_name'] ?? fallbackName).toString();
         final String cloudPhone =
@@ -319,58 +453,55 @@ class _ActivationPageState extends State<ActivationPage> {
           schoolCode: cleanSchoolCode,
           adminName: cloudName,
           adminPhone: cloudPhone,
+          isOwner: isMaster ? true : null,
+        );
+      }
+    });
+
+    _registryApprovalListener =
+        SchoolDeviceAccessService.watchRegistryDoc(cleanSchoolCode)
+            .listen((regSnap) async {
+      if (entering || !regSnap.exists || !mounted) return;
+      final data = regSnap.data();
+      if (SchoolDeviceAccessService.isOwnerOrAllowedInMap(data, _deviceId)) {
+        entering = true;
+        await _completeActivationAndEnter(
+          schoolCode: cleanSchoolCode,
+          adminName: fallbackName,
+          adminPhone: fallbackPhone,
+          isOwner: SchoolDeviceAccessService.isOwnerInMap(data, _deviceId),
         );
       }
     });
   }
 
-  // تسجيل الجهاز في Firestore
-  Future<void> _registerDeviceInFirebase(
-      String cleanSchoolCode, String phone, String adminName) async {
-    var schoolDocRef =
-        FirebaseFirestore.instance.collection('schools').doc(cleanSchoolCode);
-    var schoolDoc =
-        await schoolDocRef.get(const GetOptions(source: Source.server));
-    bool schoolExists = schoolDoc.exists;
+  // تسجيل الجهاز في Firestore (`attadbir` + `schools/{code}/devices`)
+  Future<SchoolDeviceAccessResult> _registerDeviceInFirebase(
+    String cleanSchoolCode,
+    String phone,
+    String adminName, {
+    String activationCode = '',
+    bool forceApproveFromValidCode = false,
+  }) async {
+    final result = await SchoolDeviceAccessService.registerOrJoinSchool(
+      schoolCode: cleanSchoolCode,
+      deviceId: _deviceId,
+      adminName: adminName,
+      adminPhone: phone,
+      activationCode: activationCode,
+      forceApproveFromValidCode: forceApproveFromValidCode,
+    );
 
-    var devicesSnapshot = await schoolDocRef
-        .collection('devices')
-        .get(const GetOptions(source: Source.server));
-    bool isFirstDevice = !schoolExists || devicesSnapshot.docs.isEmpty;
-
-    if (!schoolExists) {
-      await schoolDocRef.set({
-        'school_code': cleanSchoolCode,
-        'school_name': 'مؤسسة تعليمية',
-        'region': '',
-        'master_device_id': _deviceId,
-        'creator_device_id': _deviceId,
-        'creator_name': adminName.trim(),
-        'created_at': FieldValue.serverTimestamp(),
-        'updated_at': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-    }
-
-    String initialStatus = isFirstDevice ? 'approved' : 'pending';
-
-    await schoolDocRef.collection('devices').doc(_deviceId).set({
-      'device_id': _deviceId,
-      'admin_phone': phone,
-      'admin_name': adminName,
-      'user_role': 'إداري',
-      'subject': 'إدارة',
-      'status': initialStatus,
-      'is_master': isFirstDevice,
-      'requested_at': FieldValue.serverTimestamp(),
-      'activated_at': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
-
-    if (initialStatus == 'pending' && mounted) {
+    if (result.isPending && mounted) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+          SchoolDeviceAccessService.pendingJoinPrefsKey, cleanSchoolCode);
+      await prefs.setBool('is_app_activated', false);
       setState(() {
-        _errorMessage =
-            '⏳ تم إرسال طلب التفعيل بنجاح. في انتظار موافقة المشرف الرئيسي (سيدخل التطبيق تلقائياً فور الموافقة)...';
+        _errorMessage = '⏳ ${SchoolDeviceAccessService.kPendingJoinMessage}';
       });
     }
+    return result;
   }
 
   // التحقق والتفعيل
@@ -401,6 +532,83 @@ class _ActivationPageState extends State<ActivationPage> {
     });
 
     try {
+      // 1) التحقق السحابي من نظام الاشتراكات الموسمية (غشت - غشت) عبر ARJANHO: activation_codes
+      if (enteredCode.isNotEmpty) {
+        final subRes = await SeasonalSubscriptionService.verifyActivationCode(
+          code: enteredCode,
+          schoolCode: code,
+          deviceId: _deviceId,
+          userName: adminName,
+          userPhone: phone,
+          targetApp: 'arjan_idari_erp',
+        );
+        if (subRes.isPending) {
+          final effSchool =
+              subRes.schoolCode.isNotEmpty ? subRes.schoolCode : code;
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString(
+              SchoolDeviceAccessService.pendingJoinPrefsKey, effSchool);
+          await prefs.setBool('is_app_activated', false);
+          if (adminName.isNotEmpty) {
+            await prefs.setString('admin_name', adminName);
+          }
+          if (phone.isNotEmpty) {
+            await prefs.setString('admin_phone', phone);
+          }
+          _startListeningForApproval(effSchool, adminName, phone);
+          if (mounted) {
+            setState(() {
+              _isChecking = false;
+              _errorMessage =
+                  '⏳ ${SchoolDeviceAccessService.kPendingJoinMessage}';
+            });
+          }
+          return;
+        }
+        if (subRes.valid) {
+          final effSchool =
+              subRes.schoolCode.isNotEmpty ? subRes.schoolCode : code;
+          await _registerDeviceInFirebase(
+            effSchool,
+            phone,
+            adminName,
+            activationCode: enteredCode,
+            forceApproveFromValidCode: true,
+          );
+          await FirebaseFirestore.instance
+              .collection('schools')
+              .doc(effSchool)
+              .collection('devices')
+              .doc(_deviceId)
+              .set({
+            'status': 'approved',
+            'activation_code': enteredCode,
+            'plan_type': subRes.planType,
+            'season': subRes.season,
+            'is_master': subRes.isOwner,
+            'activated_at': FieldValue.serverTimestamp(),
+          }, SetOptions(merge: true));
+          if (!mounted) return;
+          await _completeActivationAndEnter(
+            schoolCode: effSchool,
+            adminName: adminName,
+            adminPhone: phone,
+            isOwner: subRes.isOwner,
+          );
+          return;
+        } else if (subRes.message.contains('إيقاف') ||
+            subRes.message.contains('انتهت') ||
+            subRes.message.contains('مرتبط بجهاز آخر') ||
+            subRes.message.contains('مخصص لتطبيق آخر') ||
+            subRes.message.contains('مخصص لرمز المؤسسة')) {
+          setState(() {
+            _isChecking = false;
+            _errorMessage = subRes.message;
+          });
+          return;
+        }
+      }
+
       String unifiedCode = await generateExpectedCode(
         schoolCode: code,
         adminName: adminName,
@@ -790,7 +998,45 @@ class _ActivationPageState extends State<ActivationPage> {
                               color: Colors.white),
                         ),
                       ),
-                    )
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFF38BDF8),
+                          side: const BorderSide(color: Color(0xFF38BDF8)),
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                        ),
+                        onPressed: _isChecking
+                            ? null
+                            : () async {
+                                final trial = await SeasonalSubscriptionService
+                                    .checkOrStartFreeTrial(startIfUnset: true);
+                                if (!mounted) return;
+                                if (!trial.active) {
+                                  setState(() {
+                                    _errorMessage =
+                                        '⌛ انتهت فترة التجربة المجانية (7 أيام). المرجو إدخال كود اشتراك موسمي (فردي 50 د.م أو مؤسساتي 2500 د.م).';
+                                  });
+                                  return;
+                                }
+                                final sc = _schoolCodeController.text
+                                    .trim()
+                                    .toUpperCase();
+                                await _completeActivationAndEnter(
+                                  schoolCode: sc.isNotEmpty ? sc : 'XYZ',
+                                  adminName: _adminNameController.text.trim(),
+                                  adminPhone: _phoneController.text.trim(),
+                                );
+                              },
+                        icon: const Icon(Icons.rocket_launch, size: 16),
+                        label: const Text(
+                          'بدء التجربة المجانية (7 أيام)',
+                          style: TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),

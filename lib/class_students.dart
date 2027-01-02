@@ -4693,6 +4693,62 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
                             ),
                           ],
                         ),
+                        const SizedBox(height: 8),
+                        FutureBuilder<String>(
+                          future: GlobalStudentIndexService.buildStudentQrPayload(
+                            schoolCode: _schoolCode,
+                            schoolName: _schoolName,
+                            student: student,
+                            tuteur: globalTuteursDb[stCode],
+                          ),
+                          builder: (context, qrSnap) {
+                            final qrData = qrSnap.data ?? '';
+                            if (qrData.isEmpty) return const SizedBox.shrink();
+                            return Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                    color: const Color(0xFF38BDF8), width: 1.2),
+                              ),
+                              child: Row(
+                                children: [
+                                  QrImageView(
+                                    data: qrData,
+                                    version: QrVersions.auto,
+                                    size: 74,
+                                    padding: EdgeInsets.zero,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  const Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'رمز QR للربط الفوري لتطبيق الأولياء',
+                                          style: TextStyle(
+                                            color: Color(0xFF0F172A),
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                        SizedBox(height: 3),
+                                        Text(
+                                          'امسح هذا الرمز من تطبيق «التواصل المدرسي» لربط ملف التلميذ مباشرة بضغطة واحدة.',
+                                          style: TextStyle(
+                                            color: Color(0xFF475569),
+                                            fontSize: 10,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
                         const Divider(
                             color: Color(0xFF374151), height: 20, thickness: 1),
 
@@ -5408,6 +5464,14 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
       List<dynamic> history) async {
     final List<String> teacherNotes =
         await _loadTeacherNotesForStudent(student);
+    final String stCodePdf = (student['code'] ?? '').toString().trim();
+    final String qrPayloadPdf =
+        await GlobalStudentIndexService.buildStudentQrPayload(
+      schoolCode: _schoolCode,
+      schoolName: _schoolName,
+      student: student,
+      tuteur: globalTuteursDb[stCodePdf],
+    );
     final pdf = pw.Document();
     final font = await PdfGoogleFonts.amiriRegular();
     final boldFont = await PdfGoogleFonts.amiriBold();
@@ -5539,19 +5603,49 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
                               style: const pw.TextStyle(fontSize: 10.5)),
                         )),
                   ],
-                  pw.SizedBox(height: 36),
+                  pw.SizedBox(height: 24),
                   pw.Row(
                     mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    crossAxisAlignment: pw.CrossAxisAlignment.center,
                     children: [
-                      pw.Text('توقيع الإدارة التربوية:',
-                          style: pw.TextStyle(
-                              fontWeight: pw.FontWeight.bold, fontSize: 12)),
-                      pw.Text('توقيع ولي الأمر (عِلم وخبر):',
-                          style: pw.TextStyle(
-                              fontWeight: pw.FontWeight.bold, fontSize: 12)),
+                      pw.Column(
+                        crossAxisAlignment: pw.CrossAxisAlignment.start,
+                        children: [
+                          pw.Text('توقيع الإدارة التربوية:',
+                              style: pw.TextStyle(
+                                  fontWeight: pw.FontWeight.bold, fontSize: 12)),
+                          pw.SizedBox(height: 26),
+                          pw.Text('توقيع ولي الأمر (عِلم وخبر):',
+                              style: pw.TextStyle(
+                                  fontWeight: pw.FontWeight.bold, fontSize: 12)),
+                        ],
+                      ),
+                      if (qrPayloadPdf.isNotEmpty)
+                        pw.Container(
+                          padding: const pw.EdgeInsets.all(6),
+                          decoration: pw.BoxDecoration(
+                            border: pw.Border.all(
+                                color: PdfColors.grey600, width: 0.8),
+                            borderRadius: pw.BorderRadius.circular(6),
+                          ),
+                          child: pw.Column(
+                            children: [
+                              pw.BarcodeWidget(
+                                barcode: pw.Barcode.qrCode(),
+                                data: qrPayloadPdf,
+                                width: 68,
+                                height: 68,
+                              ),
+                              pw.SizedBox(height: 3),
+                              pw.Text('QR للربط بتطبيق الأولياء',
+                                  style: const pw.TextStyle(
+                                      fontSize: 7.5, color: PdfColors.grey700)),
+                            ],
+                          ),
+                        ),
                     ],
                   ),
-                  pw.SizedBox(height: 40),
+                  pw.SizedBox(height: 20),
                 ],
               ),
             )
@@ -8210,6 +8304,42 @@ $passEleve
                       style: IconButton.styleFrom(
                         backgroundColor:
                             const Color(0xFF8B5CF6), // لون بنفسجي مميز
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8)),
+                      ),
+                    ),
+                    // 🟢 زر المواعيد الإدارية الذكية (قفل لحظي للفترات)
+                    IconButton(
+                      onPressed: () => AdminAppointmentsManagerDialog.show(
+                        context,
+                        schoolCode: _schoolCode,
+                        studentsData: globalStudentsData,
+                        absenceHoursResolver: (mc) {
+                          final rec = ConductBehaviorManager.getRecord(mc);
+                          return (rec['unjustified_hours'] as num?)?.toDouble() ?? 0;
+                        },
+                        isReferredToAdminResolver: (mc) {
+                          final log = _studentLogs[mc];
+                          if (log is Map) {
+                            final hist = log['history'];
+                            if (hist is List &&
+                                hist.any((h) =>
+                                    h is Map &&
+                                    '${h['category']} ${h['violation']}'
+                                        .contains('موجه'))) {
+                              return true;
+                            }
+                          }
+                          final rec = ConductBehaviorManager.getRecord(mc);
+                          return (rec['reports_severe'] as num? ?? 0) > 0 ||
+                              (rec['unjustified_hours'] as num? ?? 0) >= 8;
+                        },
+                      ),
+                      icon: const Icon(Icons.calendar_month,
+                          color: Colors.white, size: 20),
+                      tooltip: 'المواعيد الإدارية',
+                      style: IconButton.styleFrom(
+                        backgroundColor: const Color(0xFF0EA5E9),
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(8)),
                       ),

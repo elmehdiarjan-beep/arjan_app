@@ -1,3 +1,4 @@
+import 'widgets/force_update_gate.dart';
 import 'dart:ui' as ui;
 import 'package:flutter/rendering.dart';
 import 'dart:async';
@@ -26,6 +27,9 @@ import 'firebase_options.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:qr_flutter/qr_flutter.dart';
+import 'zero_cost_cloud_services.dart';
+import 'admin_appointments_dialog.dart';
 import 'dart:math' as math;
 
 part 'class_all_services.dart';
@@ -1375,6 +1379,7 @@ void main() async {
       cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
     );
     unawaited(CloudAiService.initialize());
+    unawaited(SafeSyncQueue.flush());
   } catch (e) {
     debugPrint('Firebase Init Error: $e');
   }
@@ -1467,7 +1472,10 @@ class MyApp extends StatelessWidget {
               backgroundColor: Color(0xFF1F2937),
             ),
           ),
-          home: const ActivationWrapper(),
+          home: const ForceUpdateGate(
+            appKey: 'arjan_idari_erp',
+            child: ActivationWrapper(),
+          ),
         );
       },
     );

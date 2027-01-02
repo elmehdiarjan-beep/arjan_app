@@ -2,7 +2,7 @@ name: arjan_app
 description: "نظام أرجان الذكي للتدبير المدرسي والأتمتة"
 publish_to: 'none'
 
-version: 2.0.7+21
+version: 2.0.9+23
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
@@ -40,6 +40,8 @@ dependencies:
   cross_file: ^0.3.3+4
   package_info_plus: ^9.0.1
   open_file: ^4.0.0
+  qr_flutter: ^4.1.0
+  syncfusion_flutter_pdf: ^33.2.13
 
 dev_dependencies:
   msix: ^3.16.7

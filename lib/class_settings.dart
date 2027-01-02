@@ -44,9 +44,12 @@ class _SettingsPageState extends State<SettingsPage> {
       builder: (ctx) => Directionality(
         textDirection: TextDirection.rtl,
         child: AlertDialog(
-          backgroundColor: const Color(0xFF1F2937),
-          title: const Text('📋 طلبات الأجهزة المعلقة',
-              style: TextStyle(color: Colors.white, fontSize: 16)),
+          backgroundColor: AppThemeHelper.surface(ctx),
+          title: Text('📋 طلبات الأجهزة المعلقة',
+              style: TextStyle(
+                  color: AppThemeHelper.textPrimary(ctx),
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold)),
           content: SizedBox(
             width: 400,
             height: 300,
@@ -62,9 +65,10 @@ class _SettingsPageState extends State<SettingsPage> {
                   return const Center(child: CircularProgressIndicator());
                 var docs = snapshot.data!.docs;
                 if (docs.isEmpty) {
-                  return const Center(
+                  return Center(
                       child: Text('لا توجد طلبات معلقة حالياً',
-                          style: TextStyle(color: Colors.white54)));
+                          style: TextStyle(
+                              color: AppThemeHelper.textSecondary(ctx))));
                 }
 
                 return ListView.builder(
@@ -75,7 +79,9 @@ class _SettingsPageState extends State<SettingsPage> {
 
                     return ListTile(
                       title: Text(device['admin_name'] ?? 'بدون اسم',
-                          style: const TextStyle(color: Colors.white)),
+                          style: TextStyle(
+                              color: AppThemeHelper.textPrimary(ctx),
+                              fontWeight: FontWeight.bold)),
                       subtitle: Wrap(
                         spacing: 4,
                         crossAxisAlignment: WrapCrossAlignment.center,
@@ -83,14 +89,15 @@ class _SettingsPageState extends State<SettingsPage> {
                           SmartPhoneText(
                             phone: (device['admin_phone'] ?? '').toString(),
                             copyLabel: 'هاتف العضو',
-                            style: const TextStyle(
-                                color: Color(0xFF38BDF8),
+                            style: TextStyle(
+                                color: AppThemeHelper.accentLink(ctx),
                                 fontSize: 11,
                                 fontWeight: FontWeight.bold),
                           ),
                           Text('| $devId',
-                              style: const TextStyle(
-                                  color: Colors.grey, fontSize: 11)),
+                              style: TextStyle(
+                                  color: AppThemeHelper.textSecondary(ctx),
+                                  fontSize: 11)),
                         ],
                       ),
                       trailing: ElevatedButton(
@@ -124,7 +131,8 @@ class _SettingsPageState extends State<SettingsPage> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx),
-              child: const Text('إغلاق', style: TextStyle(color: Colors.grey)),
+              child: Text('إغلاق',
+                  style: TextStyle(color: AppThemeHelper.textSecondary(ctx))),
             ),
           ],
         ),
@@ -144,13 +152,15 @@ class _SettingsPageState extends State<SettingsPage> {
             : subject;
 
     return ListTile(
-      leading: const Icon(Icons.person, color: Color(0xFF38BDF8)),
+      leading: Icon(Icons.person, color: AppThemeHelper.accentLink(context)),
       title: Text(name,
-          style: const TextStyle(
-              color: Colors.white, fontWeight: FontWeight.bold)),
+          style: TextStyle(
+              color: AppThemeHelper.textPrimary(context),
+              fontWeight: FontWeight.bold)),
       subtitle: Text(
         taskDisplay, // 🟢 تظهر "إداري" أو "PC" مباشرة بدون إلحاق كلمة (المهمة)
-        style: const TextStyle(color: Color(0xFFFDE047), fontSize: 12),
+        style: TextStyle(
+            color: AppThemeHelper.accentTitle(context), fontSize: 12),
       ),
       trailing: Text(
         deviceData['status'] == 'approved' ? '🟢 مفعّل' : '⏳ قيد الانتظار',
@@ -216,58 +226,130 @@ class _SettingsPageState extends State<SettingsPage> {
       } else if (Platform.isAndroid) {
         AndroidDeviceInfo androidInfo = await deviceInfo.androidInfo;
         _currentDeviceId = androidInfo.id.toUpperCase();
+      } else if (Platform.isIOS) {
+        IosDeviceInfo iosInfo = await deviceInfo.iosInfo;
+        _currentDeviceId = (iosInfo.identifierForVendor ?? 'IOS-ARJAN-01').toUpperCase();
       } else if (Platform.isWindows) {
         WindowsDeviceInfo winInfo = await deviceInfo.windowsInfo;
         _currentDeviceId = winInfo.deviceId.toUpperCase();
+      } else if (Platform.isMacOS) {
+        MacOsDeviceInfo macInfo = await deviceInfo.macOsInfo;
+        _currentDeviceId = (macInfo.systemGUID ?? 'MAC-ARJAN-01').toUpperCase();
+      } else if (Platform.isLinux) {
+        LinuxDeviceInfo linuxInfo = await deviceInfo.linuxInfo;
+        _currentDeviceId = (linuxInfo.machineId ?? 'LINUX-ARJAN-01').toUpperCase();
       }
     } catch (_) {}
 
+    // تحميل فوري لحالة المشرف من الذاكرة المحلية لتفادي اختفاء الأزرار لحظياً أو عند ضعف الاتصال
+    final cachedMaster = prefs.getBool('is_master_device_$_schoolCode');
+    if (cachedMaster == true && mounted) {
+      setState(() => _isMasterDevice = true);
+    }
+
+    String normSimple(String s) => s
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[أإآ]'), 'ا')
+        .replaceAll('ة', 'ه')
+        .replaceAll('ى', 'ي')
+        .replaceAll(RegExp(r'\s+'), '');
+
+    String normPhone(String s) => s.replaceAll(RegExp(r'\D'), '');
+
+
     try {
-      final savedAdminName =
-          (prefs.getString('admin_name') ?? '').trim().toLowerCase();
+      final savedAdminName = normSimple(prefs.getString('admin_name') ?? '');
+      final savedAdminPhone = normPhone(prefs.getString('admin_phone') ?? '');
+      final currentDevUp = _currentDeviceId.trim().toUpperCase();
       final schoolRef =
           FirebaseFirestore.instance.collection('schools').doc(_schoolCode);
       final schoolSnap = await schoolRef.get();
       final schoolData = schoolSnap.data() ?? {};
-      final creatorDeviceId = (schoolData['creator_device_id'] ??
-              schoolData['master_device_id'] ??
-              '')
-          .toString()
-          .trim()
-          .toUpperCase();
+      final regData =
+          await SchoolDeviceAccessService.getRegistryData(_schoolCode);
+      final regOwnerDeviceId =
+          (regData?['ownerDeviceId'] ?? '').toString().trim().toUpperCase();
+      final creatorDeviceId = regOwnerDeviceId.isNotEmpty
+          ? regOwnerDeviceId
+          : (schoolData['creator_device_id'] ??
+                  schoolData['master_device_id'] ??
+                  '')
+              .toString()
+              .trim()
+              .toUpperCase();
       final creatorName =
-          (schoolData['creator_name'] ?? '').toString().trim().toLowerCase();
+          normSimple((schoolData['creator_name'] ?? '').toString());
+      final creatorPhone =
+          normPhone((schoolData['creator_phone'] ?? '').toString());
 
-      var devicesSnapshot = await schoolRef
-          .collection('devices')
-          .orderBy('activated_at', descending: false)
-          .get();
+      // جلب بدون orderBy لتفادي استبعاد الأجهزة التي لا تحتوي على حقل activated_at
+      final devicesSnapshot = await schoolRef.collection('devices').get();
+      final docs = devicesSnapshot.docs.toList()
+        ..sort((a, b) {
+          final da = a.data()['activated_at'] ?? a.data()['requested_at'];
+          final db = b.data()['activated_at'] ?? b.data()['requested_at'];
+          final ta = da is Timestamp ? da.millisecondsSinceEpoch : (1 << 50);
+          final tb = db is Timestamp ? db.millisecondsSinceEpoch : (1 << 50);
+          return ta.compareTo(tb);
+        });
 
       bool isMaster = false;
-      if (creatorDeviceId.isNotEmpty &&
-          creatorDeviceId == _currentDeviceId.toUpperCase()) {
+      if (SchoolDeviceAccessService.isOwnerInMap(regData, currentDevUp)) {
+        isMaster = true;
+      } else if (creatorDeviceId.isNotEmpty && creatorDeviceId == currentDevUp) {
         isMaster = true;
       } else if (creatorName.isNotEmpty &&
           savedAdminName.isNotEmpty &&
           creatorName == savedAdminName) {
         isMaster = true;
-      } else if (devicesSnapshot.docs.isNotEmpty) {
-        final firstDoc = devicesSnapshot.docs.first;
-        final firstData = firstDoc.data();
-        final firstName =
-            (firstData['admin_name'] ?? '').toString().trim().toLowerCase();
-        if (firstDoc.id.toUpperCase() == _currentDeviceId.toUpperCase() ||
-            (firstName.isNotEmpty &&
-                savedAdminName.isNotEmpty &&
-                firstName == savedAdminName)) {
-          isMaster = true;
+      } else if (creatorPhone.isNotEmpty &&
+          savedAdminPhone.isNotEmpty &&
+          creatorPhone == savedAdminPhone) {
+        isMaster = true;
+      }
+
+      if (!isMaster) {
+        for (final d in docs) {
+          final data = d.data();
+          if (d.id.toUpperCase() == currentDevUp &&
+              (data['is_master'] == true)) {
+            isMaster = true;
+            break;
+          }
         }
       }
 
+      if (!isMaster && docs.isNotEmpty) {
+        final anyExplicitMaster =
+            docs.any((d) => d.data()['is_master'] == true);
+        final firstDoc = docs.first;
+        final firstData = firstDoc.data();
+        final firstName = normSimple((firstData['admin_name'] ?? '').toString());
+        final firstPhone = normPhone((firstData['admin_phone'] ?? '').toString());
+        if (firstDoc.id.toUpperCase() == currentDevUp ||
+            (firstName.isNotEmpty &&
+                savedAdminName.isNotEmpty &&
+                firstName == savedAdminName) ||
+            (firstPhone.isNotEmpty &&
+                savedAdminPhone.isNotEmpty &&
+                firstPhone == savedAdminPhone) ||
+            (!anyExplicitMaster && creatorDeviceId.isEmpty)) {
+          isMaster = true;
+        }
+      } else if (!isMaster && docs.isEmpty && _schoolCode != 'XYZ') {
+        isMaster = true;
+      }
+
+      await prefs.setBool('is_master_device_$_schoolCode', isMaster);
       if (mounted) {
         setState(() => _isMasterDevice = isMaster);
       }
-    } catch (_) {}
+    } catch (_) {
+      if (cachedMaster == null && mounted && _schoolCode != 'XYZ') {
+        setState(() => _isMasterDevice = true);
+      }
+    }
 
     _listenToDeviceActivationStatus();
   }
@@ -468,16 +550,21 @@ class _SettingsPageState extends State<SettingsPage> {
     showDialog(
       context: context,
       barrierDismissible: false,
-      builder: (BuildContext context) {
+      builder: (BuildContext dialogCtx) {
         return Directionality(
           textDirection: TextDirection.rtl,
           child: AlertDialog(
-            backgroundColor: const Color(0xFF1F2937),
-            title: const Text('🔔 دعوة انضمام للمؤسسة',
-                style: TextStyle(color: Color(0xFFFDE047), fontSize: 16)),
+            backgroundColor: AppThemeHelper.surface(dialogCtx),
+            title: Text('🔔 دعوة انضمام للمؤسسة',
+                style: TextStyle(
+                    color: AppThemeHelper.accentTitle(dialogCtx),
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold)),
             content: Text(
                 'لقد قام المشرف على مؤسسة $_schoolName بدعوتك للانضمام كمشارك في إدارة المؤسسة. هل توافق على الانضمام؟',
-                style: const TextStyle(color: Colors.white, fontSize: 13)),
+                style: TextStyle(
+                    color: AppThemeHelper.textPrimary(dialogCtx),
+                    fontSize: 13)),
             actions: [
               ElevatedButton.icon(
                 onPressed: () async {
@@ -492,11 +579,10 @@ class _SettingsPageState extends State<SettingsPage> {
                   await prefs.setString('school_code', _schoolCode);
                   await prefs.setBool('is_app_activated', true);
 
-                  if (context.mounted) Navigator.of(context).pop();
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                        content: Text('✅ تمت الموافقة على الانضمام بنجاح')));
-                  }
+                  if (dialogCtx.mounted) Navigator.of(dialogCtx).pop();
+                  if (!mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                      content: Text('✅ تمت الموافقة على الانضمام بنجاح')));
                   setState(() {});
                 },
                 icon: const Icon(Icons.check, size: 14, color: Colors.white),
@@ -513,19 +599,17 @@ class _SettingsPageState extends State<SettingsPage> {
                       .collection('devices')
                       .doc(_currentDeviceId)
                       .delete();
-                  if (!context.mounted) return;
-                  Navigator.of(context).pop();
+                  if (dialogCtx.mounted) Navigator.of(dialogCtx).pop();
 
                   final prefs = await SharedPreferences.getInstance();
                   await prefs.setBool('is_app_activated', false);
 
-// 👈 التغيير هنا: كنستعملو context.mounted عوض mounted بوحدها
-                  if (context.mounted) {
-                    Navigator.of(context).pushReplacement(
-                      MaterialPageRoute(
-                          builder: (context) => const DashboardPage()),
-                    );
-                  }
+                  if (!mounted) return;
+                  Navigator.of(context).pushReplacement(
+                    MaterialPageRoute(
+                        builder: (context) => const DashboardPage()),
+                  );
+
                 },
                 icon: const Icon(Icons.close, size: 14, color: Colors.white),
                 label: const Text('رفض ❌',
@@ -569,13 +653,13 @@ class _SettingsPageState extends State<SettingsPage> {
             return Directionality(
               textDirection: TextDirection.rtl,
               child: AlertDialog(
-                backgroundColor: const Color(0xFF1F2937),
+                backgroundColor: AppThemeHelper.surface(context),
                 title: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text('👥 الأعضاء المشتركين في المؤسسة',
+                    Text('👥 الأعضاء المشتركين في المؤسسة',
                         style: TextStyle(
-                            color: Color(0xFFFDE047),
+                            color: AppThemeHelper.accentTitle(context),
                             fontSize: 15,
                             fontWeight: FontWeight.bold)),
                     if (_isMasterDevice)
@@ -599,217 +683,317 @@ class _SettingsPageState extends State<SettingsPage> {
                         TextField(
                           controller: searchMemberController,
                           onChanged: (_) => setStateDialog(() {}),
-                          style: const TextStyle(
-                              color: Colors.white, fontSize: 12),
+                          style: TextStyle(
+                              color: AppThemeHelper.textPrimary(context),
+                              fontSize: 12),
                           decoration: InputDecoration(
                             hintText:
                                 '🔍 ابحث بالاسم أو رقم الهاتف لدعوة عضو...',
-                            hintStyle: const TextStyle(
-                                color: Colors.grey, fontSize: 11),
+                            hintStyle: TextStyle(
+                                color: AppThemeHelper.textSecondary(context),
+                                fontSize: 11),
                             border: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(8)),
                             filled: true,
-                            fillColor: const Color(0xFF111827),
+                            fillColor: AppThemeHelper.surfaceAlt(context),
                             isDense: true,
                           ),
                         ),
                         const SizedBox(height: 8),
                       ],
                       Expanded(
-                        child: StreamBuilder<QuerySnapshot>(
-                          stream: FirebaseFirestore.instance
-                              .collection('schools')
-                              .doc(_schoolCode)
-                              .collection('devices')
-                              .orderBy('activated_at', descending: false)
-                              .snapshots(),
-                          builder: (context, snapshot) {
-                            if (!snapshot.hasData) {
-                              return const Center(
-                                  child: CircularProgressIndicator(
-                                      color: Color(0xFF38BDF8)));
-                            }
-                            var docs = snapshot.data!.docs;
+                        child: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+                          stream: SchoolDeviceAccessService.watchRegistryDoc(_schoolCode),
+                          builder: (context, regSnap) {
+                            final regData = regSnap.data?.data();
+                            final ownerId = (regData?['ownerDeviceId'] ?? '')
+                                .toString()
+                                .trim()
+                                .toUpperCase();
+                            final regAllowed =
+                                SchoolDeviceAccessService.normalizeDeviceList(
+                                    regData?['allowedDevices']);
+                            return StreamBuilder<QuerySnapshot>(
+                              stream: FirebaseFirestore.instance
+                                  .collection('schools')
+                                  .doc(_schoolCode)
+                                  .collection('devices')
+                                  .snapshots(),
+                              builder: (context, snapshot) {
+                                if (!snapshot.hasData) {
+                                  return Center(
+                                      child: CircularProgressIndicator(
+                                          color: AppThemeHelper.accentLink(
+                                              context)));
+                                }
+                                final byId = <String, Map<String, dynamic>>{};
+                                for (final doc in snapshot.data!.docs) {
+                                  final id = doc.id.trim().toUpperCase();
+                                  byId[id] = Map<String, dynamic>.from(
+                                      doc.data() as Map<String, dynamic>);
+                                }
+                                // دمج الأجهزة المقبولة من attadbir (allowedDevices + ownerDeviceId)
+                                for (final id in {
+                                  if (ownerId.isNotEmpty) ownerId,
+                                  ...regAllowed,
+                                }) {
+                                  byId.putIfAbsent(
+                                    id,
+                                    () => {
+                                      'device_id': id,
+                                      'admin_name': id == ownerId
+                                          ? 'المشرف الرئيسي'
+                                          : 'جهاز مصرح به',
+                                      'admin_phone': '',
+                                      'status': 'approved',
+                                      'is_master': id == ownerId,
+                                    },
+                                  );
+                                }
+                                var entries = byId.entries.toList()
+                                  ..sort((a, b) {
+                                    final aOwner = (a.key == ownerId ||
+                                        a.value['is_master'] == true);
+                                    final bOwner = (b.key == ownerId ||
+                                        b.value['is_master'] == true);
+                                    if (aOwner != bOwner) {
+                                      return aOwner ? -1 : 1;
+                                    }
+                                    final da = a.value['activated_at'] ??
+                                        a.value['requested_at'];
+                                    final db = b.value['activated_at'] ??
+                                        b.value['requested_at'];
+                                    final ta = da is Timestamp
+                                        ? da.millisecondsSinceEpoch
+                                        : (1 << 50);
+                                    final tb = db is Timestamp
+                                        ? db.millisecondsSinceEpoch
+                                        : (1 << 50);
+                                    return ta.compareTo(tb);
+                                  });
 
-                            if (_isMasterDevice &&
-                                searchMemberController.text.trim().isNotEmpty) {
-                              String query = searchMemberController.text
-                                  .trim()
-                                  .toLowerCase();
-                              docs = docs.where((doc) {
-                                var data = doc.data() as Map<String, dynamic>;
-                                String name = (data['admin_name'] ?? '')
-                                    .toString()
-                                    .toLowerCase();
-                                String phone = (data['admin_phone'] ?? '')
-                                    .toString()
-                                    .toLowerCase();
-                                return name.contains(query) ||
-                                    phone.contains(query);
-                              }).toList();
-                            }
+                                if (_isMasterDevice &&
+                                    searchMemberController.text
+                                        .trim()
+                                        .isNotEmpty) {
+                                  String query = searchMemberController.text
+                                      .trim()
+                                      .toLowerCase();
+                                  entries = entries.where((e) {
+                                    final data = e.value;
+                                    String name = (data['admin_name'] ?? '')
+                                        .toString()
+                                        .toLowerCase();
+                                    String phone = (data['admin_phone'] ?? '')
+                                        .toString()
+                                        .toLowerCase();
+                                    return name.contains(query) ||
+                                        phone.contains(query) ||
+                                        e.key.toLowerCase().contains(query);
+                                  }).toList();
+                                }
 
-                            if (docs.isEmpty) {
-                              return Center(
-                                child: Column(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    const Text(
-                                        'لا يوجد أعضاء مسجلين أو مطابقين للبحث.',
-                                        style: TextStyle(
-                                            color: Colors.grey, fontSize: 12)),
-                                    const SizedBox(height: 10),
-                                    if (_isMasterDevice)
-                                      ElevatedButton.icon(
-                                        onPressed: () {
-                                          _showAdminInviteDialog(
-                                              context,
-                                              searchMemberController.text
-                                                  .trim());
-                                        },
-                                        icon: const Icon(Icons.chat,
-                                            size: 14, color: Colors.white),
-                                        label: const Text(
-                                            'إرسال دعوة انضمام (واتساب)',
-                                            style: TextStyle(
-                                                color: Colors.white,
-                                                fontSize: 11,
-                                                fontWeight: FontWeight.bold)),
-                                        style: ElevatedButton.styleFrom(
-                                          backgroundColor:
-                                              const Color(0xFF25D366),
-                                          padding: const EdgeInsets.symmetric(
-                                              horizontal: 12, vertical: 8),
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              );
-                            }
-                            return ListView.builder(
-                              itemCount: docs.length,
-                              itemBuilder: (context, index) {
-                                var dData =
-                                    docs[index].data() as Map<String, dynamic>;
-                                String devId = docs[index].id;
-                                String adminName =
-                                    dData['admin_name'] ?? 'مسؤول المؤسسة';
-                                String adminPhone =
-                                    dData['admin_phone'] ?? 'غير متوفر';
-                                String deviceStatus =
-                                    dData['status'] ?? 'approved';
-                                bool isMaster = index == 0;
-
-                                return Card(
-                                  color: const Color(0xFF374151),
-                                  margin:
-                                      const EdgeInsets.symmetric(vertical: 4),
-                                  child: Padding(
-                                    padding: const EdgeInsets.all(8.0),
-                                    child: Row(
+                                if (entries.isEmpty) {
+                                  return Center(
+                                    child: Column(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
                                       children: [
-                                        Icon(
-                                            isMaster
-                                                ? Icons.star
-                                                : Icons.person,
-                                            color: isMaster
-                                                ? const Color(0xFFFDE047)
-                                                : const Color(0xFF38BDF8),
-                                            size: 22),
-                                        const SizedBox(width: 8),
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Text(
-                                                '$adminName ${isMaster ? '(المشرف الرئيسي)' : '(عضو مشترك)'}',
-                                                style: const TextStyle(
+                                        const Text(
+                                            'لا يوجد أعضاء مسجلين أو مطابقين للبحث.',
+                                            style: TextStyle(
+                                                color: Colors.grey,
+                                                fontSize: 12)),
+                                        const SizedBox(height: 10),
+                                        if (_isMasterDevice)
+                                          ElevatedButton.icon(
+                                            onPressed: () {
+                                              _showAdminInviteDialog(
+                                                  context,
+                                                  searchMemberController.text
+                                                      .trim());
+                                            },
+                                            icon: const Icon(Icons.chat,
+                                                size: 14, color: Colors.white),
+                                            label: const Text(
+                                                'إرسال دعوة انضمام (واتساب)',
+                                                style: TextStyle(
                                                     color: Colors.white,
-                                                    fontSize: 12,
+                                                    fontSize: 11,
                                                     fontWeight:
-                                                        FontWeight.bold),
-                                              ),
-                                              const SizedBox(height: 2),
-                                              Row(
+                                                        FontWeight.bold)),
+                                            style: ElevatedButton.styleFrom(
+                                              backgroundColor:
+                                                  const Color(0xFF25D366),
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                      horizontal: 12,
+                                                      vertical: 8),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  );
+                                }
+                                return ListView.builder(
+                                  itemCount: entries.length,
+                                  itemBuilder: (context, index) {
+                                    var devId = entries[index].key;
+                                    var dData = entries[index].value;
+                                    String adminName =
+                                        (dData['admin_name'] ?? 'مسؤول المؤسسة')
+                                            .toString();
+                                    String adminPhone =
+                                        (dData['admin_phone'] ?? 'غير متوفر')
+                                            .toString();
+                                    String deviceStatus =
+                                        (dData['status'] ?? 'approved')
+                                            .toString();
+                                    bool isMaster = ownerId.isNotEmpty
+                                        ? devId == ownerId
+                                        : (dData['is_master'] == true ||
+                                            index == 0);
+
+                                    return Card(
+                                      color: AppThemeHelper.cardMuted(context),
+                                      margin: const EdgeInsets.symmetric(
+                                          vertical: 4),
+                                      child: Padding(
+                                        padding: const EdgeInsets.all(8.0),
+                                        child: Row(
+                                          children: [
+                                            Icon(
+                                                isMaster
+                                                    ? Icons.star
+                                                    : Icons.person,
+                                                color: isMaster
+                                                    ? AppThemeHelper
+                                                        .accentTitle(context)
+                                                    : AppThemeHelper.accentLink(
+                                                        context),
+                                                size: 22),
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
                                                 children: [
-                                                  const Text('الهاتف: ',
-                                                      style: TextStyle(
-                                                          color:
-                                                              Color(0xFF93C5FD),
-                                                          fontSize: 11)),
-                                                  Flexible(
-                                                    child: SmartPhoneText(
-                                                      phone: adminPhone,
-                                                      copyLabel:
-                                                          'هاتف $adminName',
-                                                      style: const TextStyle(
-                                                          color:
-                                                              Color(0xFF93C5FD),
-                                                          fontSize: 11,
-                                                          fontWeight:
-                                                              FontWeight.bold),
+                                                  Text(
+                                                    '$adminName ${isMaster ? '(المشرف الرئيسي)' : '(عضو مشترك)'}',
+                                                    style: TextStyle(
+                                                        color: AppThemeHelper
+                                                            .textPrimary(
+                                                                context),
+                                                        fontSize: 12,
+                                                        fontWeight:
+                                                            FontWeight.bold),
+                                                  ),
+                                                  const SizedBox(height: 2),
+                                                  if (adminPhone.isNotEmpty &&
+                                                      adminPhone !=
+                                                          'غير متوفر')
+                                                    Row(
+                                                      children: [
+                                                        Text('الهاتف: ',
+                                                            style: TextStyle(
+                                                                color: AppThemeHelper
+                                                                    .accentSubLink(
+                                                                        context),
+                                                                fontSize: 11)),
+                                                        Flexible(
+                                                          child: SmartPhoneText(
+                                                            phone: adminPhone,
+                                                            copyLabel:
+                                                                'هاتف $adminName',
+                                                            style: TextStyle(
+                                                                color: AppThemeHelper
+                                                                    .accentSubLink(
+                                                                        context),
+                                                                fontSize: 11,
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .bold),
+                                                          ),
+                                                        ),
+                                                      ],
                                                     ),
+                                                  Text(
+                                                    'المعرف: $devId',
+                                                    style: TextStyle(
+                                                        color: AppThemeHelper
+                                                            .textSecondary(
+                                                                context),
+                                                        fontSize: 10),
                                                   ),
                                                 ],
                                               ),
-                                            ],
-                                          ),
-                                        ),
-                                        // أزرار التحكم وحذف العضو للمشرف الرئيسي
-                                        if (_isMasterDevice && !isMaster) ...[
-                                          if (deviceStatus == 'pending_invite')
-                                            const Text('⏳ بانتظار الرد',
-                                                style: TextStyle(
-                                                    color: Colors.orange,
-                                                    fontSize: 10))
-                                          else if (deviceStatus != 'approved')
-                                            ElevatedButton(
-                                              onPressed: () async {
-                                                await FirebaseFirestore.instance
-                                                    .collection('schools')
-                                                    .doc(_schoolCode)
-                                                    .collection('devices')
-                                                    .doc(devId)
-                                                    .update({
-                                                  'status': 'pending_invite'
-                                                });
-                                                setStateDialog(() {});
-                                                if (context.mounted) {
-                                                  ScaffoldMessenger.of(context)
-                                                      .showSnackBar(const SnackBar(
-                                                          content: Text(
-                                                              '📤 تم إرسال طلب الانضمام لعضو المؤسسة بنجاح')));
-                                                }
-                                              },
-                                              style: ElevatedButton.styleFrom(
-                                                  backgroundColor:
-                                                      const Color(0xFF2563EB),
-                                                  padding: const EdgeInsets
-                                                      .symmetric(
-                                                      horizontal: 6,
-                                                      vertical: 2)),
-                                              child: const Text('طلب الانضمام',
-                                                  style: TextStyle(
-                                                      color: Colors.white,
-                                                      fontSize: 10)),
                                             ),
-                                          const SizedBox(width: 4),
-                                          // 🗑️ زر حذف العضو المشترك
-                                          IconButton(
-                                            onPressed: () =>
-                                                _confirmDeleteMemberDialog(
-                                                    context, devId, adminName),
-                                            icon: const Icon(
-                                                Icons.delete_forever,
-                                                color: Color(0xFFEF4444),
-                                                size: 22),
-                                            tooltip: 'حذف العضو من المؤسسة',
-                                          ),
-                                        ],
-                                      ],
-                                    ),
-                                  ),
+                                            if (_isMasterDevice &&
+                                                !isMaster) ...[
+                                              if (deviceStatus ==
+                                                  'pending_invite')
+                                                const Text('⏳ بانتظار الرد',
+                                                    style: TextStyle(
+                                                        color: Colors.orange,
+                                                        fontSize: 10))
+                                              else if (deviceStatus !=
+                                                  'approved')
+                                                ElevatedButton(
+                                                  onPressed: () async {
+                                                    await FirebaseFirestore
+                                                        .instance
+                                                        .collection('schools')
+                                                        .doc(_schoolCode)
+                                                        .collection('devices')
+                                                        .doc(devId)
+                                                        .set({
+                                                      'status': 'pending_invite'
+                                                    }, SetOptions(merge: true));
+                                                    setStateDialog(() {});
+                                                    if (context.mounted) {
+                                                      ScaffoldMessenger.of(
+                                                              context)
+                                                          .showSnackBar(
+                                                              const SnackBar(
+                                                                  content: Text(
+                                                                      '📤 تم إرسال طلب الانضمام لعضو المؤسسة بنجاح')));
+                                                    }
+                                                  },
+                                                  style:
+                                                      ElevatedButton.styleFrom(
+                                                          backgroundColor:
+                                                              const Color(
+                                                                  0xFF2563EB),
+                                                          padding:
+                                                              const EdgeInsets
+                                                                  .symmetric(
+                                                                  horizontal: 6,
+                                                                  vertical: 2)),
+                                                  child: const Text(
+                                                      'طلب الانضمام',
+                                                      style: TextStyle(
+                                                          color: Colors.white,
+                                                          fontSize: 10)),
+                                                ),
+                                              const SizedBox(width: 4),
+                                              IconButton(
+                                                onPressed: () =>
+                                                    _confirmDeleteMemberDialog(
+                                                        context,
+                                                        devId,
+                                                        adminName),
+                                                icon: const Icon(
+                                                    Icons.delete_forever,
+                                                    color: Color(0xFFEF4444),
+                                                    size: 22),
+                                                tooltip: 'حذف العضو من المؤسسة',
+                                              ),
+                                            ],
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                  },
                                 );
                               },
                             );
@@ -843,28 +1027,32 @@ class _SettingsPageState extends State<SettingsPage> {
         return Directionality(
           textDirection: TextDirection.rtl,
           child: AlertDialog(
-            backgroundColor: const Color(0xFF1F2937),
-            title: const Text('⚠️ تأكيد حذف عضو مشترك',
-                style: TextStyle(color: Color(0xFFFDE047), fontSize: 15)),
+            backgroundColor: AppThemeHelper.surface(dialogContext),
+            title: Text('⚠️ تأكيد حذف عضو مشترك',
+                style: TextStyle(
+                    color: AppThemeHelper.accentTitle(dialogContext),
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold)),
             content: Text(
                 'هل أنت متأكد من إلغاء تفعيل وحذف العضو ($memberName) من المؤسسة؟',
-                style: const TextStyle(color: Colors.white, fontSize: 12)),
+                style: TextStyle(
+                    color: AppThemeHelper.textPrimary(dialogContext),
+                    fontSize: 12)),
             actions: [
               TextButton(
                 onPressed: () => Navigator.of(dialogContext).pop(),
-                child:
-                    const Text('إلغاء', style: TextStyle(color: Colors.grey)),
+                child: Text('إلغاء',
+                    style: TextStyle(
+                        color: AppThemeHelper.textSecondary(dialogContext))),
               ),
               ElevatedButton(
                 onPressed: () async {
                   Navigator.of(dialogContext).pop();
                   try {
-                    await FirebaseFirestore.instance
-                        .collection('schools')
-                        .doc(_schoolCode)
-                        .collection('devices')
-                        .doc(devId)
-                        .delete();
+                    await SchoolDeviceAccessService.removeAllowedDevice(
+                      schoolCode: _schoolCode,
+                      targetDeviceId: devId,
+                    );
                     if (context.mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
                           content:
@@ -896,136 +1084,177 @@ class _SettingsPageState extends State<SettingsPage> {
         return Directionality(
           textDirection: TextDirection.rtl,
           child: AlertDialog(
-            backgroundColor: const Color(0xFF1F2937),
-            title: const Text('📱 طلبات الأجهزة الجديدة (قيد الانتظار)',
-                style: TextStyle(color: Color(0xFFFDE047), fontSize: 16)),
+            backgroundColor: AppThemeHelper.surface(context),
+            title: Text('📱 طلبات الأجهزة الجديدة (قيد الانتظار)',
+                style: TextStyle(
+                    color: AppThemeHelper.accentTitle(context),
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold)),
             content: SizedBox(
               width: MediaQuery.of(context).size.width * 0.95,
               height: MediaQuery.of(context).size.height * 0.7,
-              child: StreamBuilder<QuerySnapshot>(
-                stream: FirebaseFirestore.instance
-                    .collection('schools')
-                    .doc(_schoolCode)
-                    .collection('devices')
-                    .where('status', isEqualTo: 'pending')
-                    .snapshots(),
-                builder: (context, snapshot) {
-                  if (!snapshot.hasData) {
-                    return const Center(child: CircularProgressIndicator());
-                  }
-                  var docs = snapshot.data!.docs;
-                  if (docs.isEmpty) {
-                    return const Center(
-                        child: Text('لا توجد أي طلبات أجهزة معلقة حالياً.',
-                            style:
-                                TextStyle(color: Colors.grey, fontSize: 13)));
-                  }
-                  return ListView.builder(
-                    itemCount: docs.length,
-                    itemBuilder: (context, index) {
-                      var dData = docs[index].data() as Map<String, dynamic>;
-                      String devId = docs[index].id;
-                      String adminName = dData['admin_name'] ?? 'بدون اسم';
-                      String adminPhone = dData['admin_phone'] ?? 'غير متوفر';
+              child: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+                stream: SchoolDeviceAccessService.watchRegistryDoc(_schoolCode),
+                builder: (context, regSnap) {
+                  final regPending =
+                      SchoolDeviceAccessService.normalizeDeviceList(
+                          regSnap.data?.data()?['pendingDevices']);
+                  return StreamBuilder<QuerySnapshot>(
+                    stream: FirebaseFirestore.instance
+                        .collection('schools')
+                        .doc(_schoolCode)
+                        .collection('devices')
+                        .where('status', isEqualTo: 'pending')
+                        .snapshots(),
+                    builder: (context, snapshot) {
+                      if (!snapshot.hasData) {
+                        return const Center(child: CircularProgressIndicator());
+                      }
+                      final byId = <String, Map<String, dynamic>>{};
+                      for (final doc in snapshot.data!.docs) {
+                        final id = doc.id.trim().toUpperCase();
+                        byId[id] = Map<String, dynamic>.from(
+                            doc.data() as Map<String, dynamic>);
+                      }
+                      for (final id in regPending) {
+                        byId.putIfAbsent(
+                          id,
+                          () => {
+                            'device_id': id,
+                            'admin_name': 'طلب التحاق جديد',
+                            'admin_phone': 'غير متوفر',
+                          },
+                        );
+                      }
+                      final entries = byId.entries.toList();
+                      if (entries.isEmpty) {
+                        return Center(
+                            child: Text('لا توجد أي طلبات أجهزة معلقة حالياً.',
+                                style: TextStyle(
+                                    color:
+                                        AppThemeHelper.textSecondary(context),
+                                    fontSize: 13)));
+                      }
+                      return ListView.builder(
+                        itemCount: entries.length,
+                        itemBuilder: (context, index) {
+                          final devId = entries[index].key;
+                          final dData = entries[index].value;
+                          final adminName =
+                              (dData['admin_name'] ?? 'بدون اسم').toString();
+                          final adminPhone =
+                              (dData['admin_phone'] ?? 'غير متوفر').toString();
 
-                      return Card(
-                        color: const Color(0xFF374151),
-                        child: Padding(
-                          padding: const EdgeInsets.all(10.0),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text('الاسم: $adminName',
-                                  style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.bold)),
-                              const SizedBox(height: 2),
-                              Row(
+                          return Card(
+                            color: AppThemeHelper.cardMuted(context),
+                            child: Padding(
+                              padding: const EdgeInsets.all(10.0),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  const Text('رقم الهاتف: ',
+                                  Text('الاسم: $adminName',
                                       style: TextStyle(
-                                          color: Color(0xFF38BDF8),
-                                          fontSize: 11)),
-                                  Flexible(
-                                    child: SmartPhoneText(
-                                      phone: adminPhone,
-                                      copyLabel: 'هاتف $adminName',
-                                      style: const TextStyle(
-                                          color: Color(0xFF38BDF8),
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.bold),
+                                          color: AppThemeHelper.textPrimary(
+                                              context),
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.bold)),
+                                  const SizedBox(height: 2),
+                                  Text('معرف الجهاز: $devId',
+                                      style: TextStyle(
+                                          color: AppThemeHelper.textSecondary(
+                                              context),
+                                          fontSize: 10.5)),
+                                  if (adminPhone.isNotEmpty &&
+                                      adminPhone != 'غير متوفر') ...[
+                                    const SizedBox(height: 2),
+                                    Row(
+                                      children: [
+                                        Text('رقم الهاتف: ',
+                                            style: TextStyle(
+                                                color:
+                                                    AppThemeHelper.accentLink(
+                                                        context),
+                                                fontSize: 11)),
+                                        Flexible(
+                                          child: SmartPhoneText(
+                                            phone: adminPhone,
+                                            copyLabel: 'هاتف $adminName',
+                                            style: TextStyle(
+                                                color:
+                                                    AppThemeHelper.accentLink(
+                                                        context),
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.bold),
+                                          ),
+                                        ),
+                                      ],
                                     ),
+                                  ],
+                                  const SizedBox(height: 8),
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: ElevatedButton(
+                                          onPressed: () async {
+                                            await SchoolDeviceAccessService
+                                                .approvePendingDevice(
+                                              schoolCode: _schoolCode,
+                                              targetDeviceId: devId,
+                                            );
+                                            if (context.mounted) {
+                                              ScaffoldMessenger.of(context)
+                                                  .showSnackBar(const SnackBar(
+                                                      content: Text(
+                                                          '✅ تمت الموافقة على الجهاز بنجاح!')));
+                                            }
+                                          },
+                                          style: ElevatedButton.styleFrom(
+                                              backgroundColor:
+                                                  const Color(0xFF15803D),
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                      vertical: 6)),
+                                          child: const Text('موافقة',
+                                              style: TextStyle(
+                                                  color: Colors.white,
+                                                  fontSize: 11)),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: ElevatedButton(
+                                          onPressed: () async {
+                                            await SchoolDeviceAccessService
+                                                .rejectPendingDevice(
+                                              schoolCode: _schoolCode,
+                                              targetDeviceId: devId,
+                                            );
+                                            if (context.mounted) {
+                                              ScaffoldMessenger.of(context)
+                                                  .showSnackBar(const SnackBar(
+                                                      content: Text(
+                                                          '❌ تم رفض طلب الجهاز بنجاح')));
+                                            }
+                                          },
+                                          style: ElevatedButton.styleFrom(
+                                              backgroundColor:
+                                                  const Color(0xFFDC2626),
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                      vertical: 6)),
+                                          child: const Text('رفض',
+                                              style: TextStyle(
+                                                  color: Colors.white,
+                                                  fontSize: 11)),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ],
                               ),
-                              const SizedBox(height: 8),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: ElevatedButton(
-                                      onPressed: () async {
-                                        await FirebaseFirestore.instance
-                                            .collection('schools')
-                                            .doc(_schoolCode)
-                                            .collection('devices')
-                                            .doc(devId)
-                                            .update({'status': 'approved'});
-                                        if (context.mounted)
-                                          Navigator.pop(context);
-                                        if (context.mounted) {
-                                          ScaffoldMessenger.of(context)
-                                              .showSnackBar(const SnackBar(
-                                                  content: Text(
-                                                      '✅ تمت الموافقة على الجهاز بنجاح!')));
-                                        }
-                                      },
-                                      style: ElevatedButton.styleFrom(
-                                          backgroundColor:
-                                              const Color(0xFF15803D),
-                                          padding: const EdgeInsets.symmetric(
-                                              vertical: 6)),
-                                      child: const Text('موافقة',
-                                          style: TextStyle(
-                                              color: Colors.white,
-                                              fontSize: 11)),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: ElevatedButton(
-                                      onPressed: () async {
-                                        await FirebaseFirestore.instance
-                                            .collection('schools')
-                                            .doc(_schoolCode)
-                                            .collection('devices')
-                                            .doc(devId)
-                                            .delete();
-                                        if (context.mounted)
-                                          Navigator.pop(context);
-                                        if (context.mounted) {
-                                          ScaffoldMessenger.of(context)
-                                              .showSnackBar(const SnackBar(
-                                                  content: Text(
-                                                      '❌ تم رفض طلب الجهاز بنجاح')));
-                                        }
-                                      },
-                                      style: ElevatedButton.styleFrom(
-                                          backgroundColor:
-                                              const Color(0xFFDC2626),
-                                          padding: const EdgeInsets.symmetric(
-                                              vertical: 6)),
-                                      child: const Text('رفض',
-                                          style: TextStyle(
-                                              color: Colors.white,
-                                              fontSize: 11)),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ),
+                            ),
+                          );
+                        },
                       );
                     },
                   );
@@ -1045,6 +1274,214 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  void _showChangeSchoolCodeDialog(BuildContext context) {
+    final TextEditingController newCodeCtrl = TextEditingController();
+    bool submitting = false;
+    String dialogMsg = '';
+
+    showDialog(
+      context: context,
+      builder: (BuildContext dialogCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setDState) {
+            return Directionality(
+              textDirection: TextDirection.rtl,
+              child: AlertDialog(
+                backgroundColor: AppThemeHelper.surface(ctx),
+                title: Text(
+                  'تغيير رمز المؤسسة / الالتحاق بمؤسسة مشتركة',
+                  style: TextStyle(
+                    color: AppThemeHelper.accentTitle(ctx),
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                content: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'رمز المؤسسة الحالي: $_schoolCode',
+                      style: TextStyle(
+                        color: AppThemeHelper.accentLink(ctx),
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'عند إدخال رمز مؤسسة قائمة، سيتم إرسال طلب التحاق تلقائياً إلى المشرف الرئيسي للمؤسسة ولن تتمكن من الوصول إلى بياناتها المشتركة إلا بعد الموافقة.',
+                      style: TextStyle(
+                        color: AppThemeHelper.textSecondary(ctx),
+                        fontSize: 11.5,
+                        height: 1.4,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: newCodeCtrl,
+                      textCapitalization: TextCapitalization.characters,
+                      style: TextStyle(color: AppThemeHelper.textPrimary(ctx)),
+                      decoration: InputDecoration(
+                        labelText: 'رمز المؤسسة الجديد (مثال: RHD)',
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        filled: true,
+                        fillColor: AppThemeHelper.surfaceAlt(ctx),
+                        isDense: true,
+                      ),
+                    ),
+                    if (dialogMsg.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        dialogMsg,
+                        style: const TextStyle(
+                          color: Colors.orangeAccent,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: submitting ? null : () => Navigator.pop(ctx),
+                    child: Text(
+                      'إلغاء',
+                      style:
+                          TextStyle(color: AppThemeHelper.textSecondary(ctx)),
+                    ),
+                  ),
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF0EA5E9),
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: submitting
+                        ? null
+                        : () async {
+                            final entered =
+                                newCodeCtrl.text.trim().toUpperCase();
+                            if (entered.isEmpty) {
+                              setDState(() => dialogMsg =
+                                  '⚠️ المرجو إدخال رمز المؤسسة الجديد.');
+                              return;
+                            }
+                            setDState(() {
+                              submitting = true;
+                              dialogMsg = '';
+                            });
+                            final prefs = await SharedPreferences.getInstance();
+                            final adminName =
+                                (prefs.getString('admin_name') ?? '').trim();
+                            final adminPhone =
+                                (prefs.getString('admin_phone') ?? '').trim();
+                            try {
+                              final res = await SchoolDeviceAccessService
+                                  .requestChangeSchoolCode(
+                                newSchoolCode: entered,
+                                oldSchoolCode: _schoolCode,
+                                deviceId: _currentDeviceId,
+                                adminName: adminName,
+                                adminPhone: adminPhone,
+                              );
+                              if (!ctx.mounted) return;
+                              if (res.isPending) {
+                                Navigator.pop(ctx);
+                                if (!context.mounted) return;
+                                await showDialog<void>(
+                                  context: context,
+                                  barrierDismissible: false,
+                                  builder: (alertCtx) => Directionality(
+                                    textDirection: TextDirection.rtl,
+                                    child: AlertDialog(
+                                      backgroundColor:
+                                          AppThemeHelper.surface(alertCtx),
+                                      title: const Text(
+                                        '⏳ طلب الالتحاق قيد الانتظار',
+                                        style: TextStyle(
+                                            fontSize: 15,
+                                            fontWeight: FontWeight.bold,
+                                            color: Colors.orange),
+                                      ),
+                                      content: Text(
+                                        SchoolDeviceAccessService
+                                            .kPendingJoinMessage,
+                                        style: TextStyle(
+                                          color: AppThemeHelper.textPrimary(
+                                              alertCtx),
+                                          fontSize: 13,
+                                          height: 1.45,
+                                        ),
+                                      ),
+                                      actions: [
+                                        ElevatedButton(
+                                          style: ElevatedButton.styleFrom(
+                                              backgroundColor:
+                                                  const Color(0xFF0EA5E9)),
+                                          onPressed: () =>
+                                              Navigator.pop(alertCtx),
+                                          child: const Text('حسناً',
+                                              style: TextStyle(
+                                                  color: Colors.white)),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                                if (!context.mounted) return;
+                                Navigator.of(context).pushAndRemoveUntil(
+                                  MaterialPageRoute(
+                                    builder: (_) => const ActivationPage(),
+                                  ),
+                                  (route) => false,
+                                );
+                              } else if (res.approved) {
+                                Navigator.pop(ctx);
+                                setState(() {
+                                  _schoolCode = res.schoolCode;
+                                  _isMasterDevice = res.isOwner;
+                                });
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        '✅ تم ربط الجهاز برمز المؤسسة (${res.schoolCode}) بنجاح.',
+                                      ),
+                                      backgroundColor: Colors.green,
+                                    ),
+                                  );
+                                }
+                              } else {
+                                setDState(() {
+                                  submitting = false;
+                                  dialogMsg = res.message;
+                                });
+                              }
+                            } catch (e) {
+                              if (ctx.mounted) {
+                                setDState(() {
+                                  submitting = false;
+                                  dialogMsg = '❌ تعذر إرسال الطلب: $e';
+                                });
+                              }
+                            }
+                          },
+                    icon: const Icon(Icons.swap_horiz, size: 16),
+                    label: Text(
+                      submitting ? 'جاري الإرسال...' : 'إرسال الطلب',
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   void _showAdminInviteDialog(BuildContext context, String initialQuery) {
     final TextEditingController phoneController = TextEditingController();
     if (RegExp(r'^\d+$').hasMatch(initialQuery)) {
@@ -1057,27 +1494,34 @@ class _SettingsPageState extends State<SettingsPage> {
         return Directionality(
           textDirection: TextDirection.rtl,
           child: AlertDialog(
-            backgroundColor: const Color(0xFF1F2937),
-            title: const Text('📥 دعوة عضو جديد عبر الواتساب',
-                style: TextStyle(color: Color(0xFFFDE047), fontSize: 15)),
+            backgroundColor: AppThemeHelper.surface(context),
+            title: Text('📥 دعوة عضو جديد عبر الواتساب',
+                style: TextStyle(
+                    color: AppThemeHelper.accentTitle(context),
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold)),
             content: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Text(
+                Text(
                     'أدخل رقم هاتف العضو لإرسال دعوة الانضمام وكود المؤسسة مباشرة عبر الواتساب:',
-                    style: TextStyle(color: Colors.white, fontSize: 12)),
+                    style: TextStyle(
+                        color: AppThemeHelper.textPrimary(context),
+                        fontSize: 12)),
                 const SizedBox(height: 10),
                 TextField(
                   controller: phoneController,
                   keyboardType: TextInputType.phone,
+                  style: TextStyle(color: AppThemeHelper.textPrimary(context)),
                   decoration: InputDecoration(
                     hintText: 'مثال: 06XXXXXXXX',
-                    hintStyle:
-                        const TextStyle(color: Colors.grey, fontSize: 11),
+                    hintStyle: TextStyle(
+                        color: AppThemeHelper.textSecondary(context),
+                        fontSize: 11),
                     border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(6)),
                     filled: true,
-                    fillColor: const Color(0xFF111827),
+                    fillColor: AppThemeHelper.surfaceAlt(context),
                     isDense: true,
                   ),
                 ),
@@ -1086,8 +1530,9 @@ class _SettingsPageState extends State<SettingsPage> {
             actions: [
               TextButton(
                 onPressed: () => Navigator.of(context).pop(),
-                child:
-                    const Text('إغلاق', style: TextStyle(color: Colors.grey)),
+                child: Text('إغلاق',
+                    style:
+                        TextStyle(color: AppThemeHelper.textSecondary(context))),
               ),
               ElevatedButton.icon(
                 onPressed: () {
@@ -1137,12 +1582,18 @@ class _SettingsPageState extends State<SettingsPage> {
     await CloudAiService.loadGlobalRobotMemory();
     final List<Map<String, String>> savedSession =
     await CloudAiService.loadRobotSessionHistory();
+    final apptSummary =
+        await AppointmentsService.fetchTodaySummary(_schoolCode);
+    final String apptAlert = (apptSummary.todayTotal > 0 ||
+            apptSummary.pendingTotal > 0)
+        ? '\n📅 تنبيه المواعيد: لديك اليوم ${apptSummary.todayTotal} موعد(مواعيد) و${apptSummary.pendingTotal} طلب(طلبات) في انتظار التأكيد. [[NAVIGATE:appointments]]'
+        : '';
 
     final List<Map<String, String>> messages = [
       {
         'role': 'bot',
         'text':
-        'مرحباً بك! أنا مساعد أرجان الذكي 🤖\nأعرف جميع بوابات التطبيق وطريقة استخراج ملفات مسار وFET، وأتحقق من ملفات مؤسستك الحية.\n${CloudAiService.getLiveMissingFilesSummary()}',
+        'مرحباً بك! أنا مساعد أرجان الذكي 🤖\nأعرف جميع بوابات التطبيق وطريقة استخراج ملفات مسار وFET، وأتحقق من ملفات مؤسستك الحية.\n${CloudAiService.getLiveMissingFilesSummary()}$apptAlert',
       },
       ...savedSession,
     ];
@@ -1284,8 +1735,34 @@ $historyText
             }
 
             if (dCtx.mounted) {
+              // حلقة التطوير الذاتي (Developer Feedback Loop)
+              final fb = DeveloperFeedbackService.detectFeedback(
+                userMessage: q,
+                aiReply: answer,
+              );
+              final bool hasNavAppt = answer.contains('[[NAVIGATE:appointments]]') ||
+                  q.contains('موعد') ||
+                  q.contains('مواعيد');
+              String cleaned = DeveloperFeedbackService.stripTags(answer);
+              if (fb != null) {
+                unawaited(DeveloperFeedbackService.submit(
+                  type: fb.type,
+                  message: q,
+                  aiSummary: fb.summary,
+                  schoolCode: _schoolCode,
+                  userRole: 'admin',
+                  appVersion: GitHubInAppUpdater.currentVersion,
+                ));
+                if (!cleaned.contains('فريق التطوير')) {
+                  cleaned =
+                      '$cleaned\n\n📩 تم إرسال ملاحظتك/طلبك تلقائياً إلى فريق التطوير لدراستها وتحسين التطبيق.';
+                }
+              }
+              if (hasNavAppt) {
+                cleaned = '$cleaned\n[[NAVIGATE:appointments]]';
+              }
               setDState(() {
-                messages.add({'role': 'bot', 'text': answer.trim()});
+                messages.add({'role': 'bot', 'text': cleaned.trim()});
                 isThinking = false;
               });
               final sessionOnly = messages.length > 1
@@ -1415,6 +1892,12 @@ $historyText
                             }
                             final m = messages[idx];
                             final isUser = m['role'] == 'user';
+                            final rawText = m['text'] ?? '';
+                            final bool showApptBtn = !isUser &&
+                                rawText.contains('[[NAVIGATE:appointments]]');
+                            final displayText = rawText
+                                .replaceAll('[[NAVIGATE:appointments]]', '')
+                                .trim();
                             return Align(
                               alignment: isUser
                                   ? Alignment.centerLeft
@@ -1431,15 +1914,67 @@ $historyText
                                       : AppThemeHelper.cardMuted(dCtx),
                                   borderRadius: BorderRadius.circular(12),
                                 ),
-                                child: SelectableText(
-                                  m['text'] ?? '',
-                                  style: TextStyle(
-                                    color: isUser
-                                        ? Colors.white
-                                        : AppThemeHelper.textPrimary(dCtx),
-                                    fontSize: 12,
-                                    height: 1.45,
-                                  ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    SelectableText(
+                                      displayText,
+                                      style: TextStyle(
+                                        color: isUser
+                                            ? Colors.white
+                                            : AppThemeHelper.textPrimary(dCtx),
+                                        fontSize: 12,
+                                        height: 1.45,
+                                      ),
+                                    ),
+                                    if (showApptBtn) ...[
+                                      const SizedBox(height: 8),
+                                      ElevatedButton.icon(
+                                        style: ElevatedButton.styleFrom(
+                                          backgroundColor:
+                                              const Color(0xFF0EA5E9),
+                                          foregroundColor: Colors.white,
+                                          visualDensity: VisualDensity.compact,
+                                        ),
+                                        onPressed: () {
+                                          Navigator.pop(ctx);
+                                          AdminAppointmentsManagerDialog.show(
+                                            context,
+                                            schoolCode: _schoolCode,
+                                            studentsData: globalStudentsData,
+                                            absenceHoursResolver: (mc) {
+                                              final rec =
+                                                  ConductBehaviorManager
+                                                      .getRecord(mc);
+                                              return (rec['unjustified_hours']
+                                                          as num?)
+                                                      ?.toDouble() ??
+                                                  0;
+                                            },
+                                            isReferredToAdminResolver: (mc) {
+                                              final rec =
+                                                  ConductBehaviorManager
+                                                      .getRecord(mc);
+                                              return (rec['reports_severe']
+                                                              as num? ??
+                                                          0) >
+                                                      0 ||
+                                                  (rec['unjustified_hours']
+                                                              as num? ??
+                                                          0) >=
+                                                      8;
+                                            },
+                                          );
+                                        },
+                                        icon: const Icon(Icons.calendar_month,
+                                            size: 16),
+                                        label: const Text(
+                                          'فتح المواعيد الإدارية',
+                                          style: TextStyle(fontSize: 11.5),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
                                 ),
                               ),
                             );
@@ -1717,81 +2252,161 @@ $historyText
               ),
               const SizedBox(height: 10),
 
-              if (_isMasterDevice) ...[
-                StreamBuilder<QuerySnapshot>(
-                  stream: FirebaseFirestore.instance
-                      .collection('schools')
-                      .doc(_schoolCode)
-                      .collection('devices')
-                      .snapshots(),
-                  builder: (context, snapshot) {
-                    int activeCount = 0;
-                    if (snapshot.hasData) {
-                      activeCount = snapshot.data!.docs
-                          .where((d) =>
-                              (d.data() as Map<String, dynamic>)['status'] ==
-                              'approved')
-                          .length;
-                    }
-                    return Card(
-                      color: AppThemeHelper.surface(context),
-                      child: ListTile(
-                        leading:
-                            const Icon(Icons.people, color: Color(0xFF3B82F6)),
-                        title: Text('الأعضاء المشتركين والأجهزة',
-                            style: TextStyle(
-                                color: AppThemeHelper.textPrimary(context),
-                                fontWeight: FontWeight.bold)),
-                        subtitle: Text(
-                            'الأعضاء المفعّلون حالياً: ($activeCount هاتف مفعل)',
-                            style: TextStyle(
-                                color: AppThemeHelper.accentSubLink(context),
-                                fontSize: 12)),
-                        trailing: Icon(Icons.arrow_forward_ios,
-                            size: 16,
-                            color: AppThemeHelper.textSecondary(context)),
-                        onTap: () => _showActiveDevicesListDialog(context),
-                      ),
-                    );
-                  },
+              Card(
+                color: AppThemeHelper.surface(context),
+                child: ListTile(
+                  leading: const Icon(Icons.swap_horiz,
+                      color: Color(0xFF0EA5E9)),
+                  title: Text(
+                    'تغيير رمز المؤسسة / الالتحاق بمؤسسة مشتركة',
+                    style: TextStyle(
+                      color: AppThemeHelper.textPrimary(context),
+                      fontWeight: FontWeight.bold,
+                      fontSize: 13.5,
+                    ),
+                  ),
+                  subtitle: Text(
+                    'الرمز الحالي: $_schoolCode • ${_isMasterDevice ? 'المشرف الرئيسي' : 'عضو مشترك'}',
+                    style: TextStyle(
+                      color: AppThemeHelper.accentSubLink(context),
+                      fontSize: 11.5,
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.arrow_forward_ios,
+                    size: 16,
+                    color: AppThemeHelper.textSecondary(context),
+                  ),
+                  onTap: () => _showChangeSchoolCodeDialog(context),
+                ),
+              ),
+              const SizedBox(height: 10),
+
+              if (!_isMasterDevice) ...[
+                Card(
+                  color: AppThemeHelper.surface(context),
+                  child: ListTile(
+                    leading: Icon(Icons.admin_panel_settings_outlined,
+                        color: AppThemeHelper.accentLink(context)),
+                    title: Text('صلاحيات المشرف الرئيسي',
+                        style: TextStyle(
+                            color: AppThemeHelper.textPrimary(context),
+                            fontWeight: FontWeight.bold,
+                            fontSize: 13.5)),
+                    subtitle: Text(
+                      'أزرار «الأعضاء المشتركين والأجهزة» و«طلبات الأجهزة الجديدة» و«الرقم السري للمسح» متاحة فقط في جهاز المشرف الرئيسي.',
+                      style: TextStyle(
+                          color: AppThemeHelper.textSecondary(context),
+                          fontSize: 11.5),
+                    ),
+                  ),
                 ),
                 const SizedBox(height: 10),
-                StreamBuilder<QuerySnapshot>(
-                  stream: FirebaseFirestore.instance
-                      .collection('schools')
-                      .doc(_schoolCode)
-                      .collection('devices')
-                      .where('status', isEqualTo: 'pending')
-                      .snapshots(),
-                  builder: (context, snapshot) {
-                    int pendingCount =
-                        (snapshot.hasData) ? snapshot.data!.docs.length : 0;
-                    return Card(
-                      color: AppThemeHelper.surface(context),
-                      child: ListTile(
-                        leading: Icon(Icons.devices,
-                            color:
-                                pendingCount > 0 ? Colors.orange : Colors.grey),
-                        title: Text('طلبات الأجهزة الجديدة',
-                            style: TextStyle(
-                                color: AppThemeHelper.textPrimary(context),
-                                fontWeight: FontWeight.bold)),
-                        subtitle: Text(
-                          pendingCount > 0
-                              ? '⚠️ توجد طلبات معلقة بانتظار موافقتك ($pendingCount)'
-                              : 'لا توجد طلبات معلقة حالياً',
-                          style: TextStyle(
-                            color: pendingCount > 0
-                                ? AppThemeHelper.accentTitle(context)
-                                : AppThemeHelper.textSecondary(context),
-                            fontSize: 12,
-                          ),
-                        ),
-                        trailing: Icon(Icons.arrow_forward_ios,
-                            size: 16,
-                            color: AppThemeHelper.textSecondary(context)),
-                        onTap: () => _showPendingDevicesDialog(context),
-                      ),
+              ],
+              if (_isMasterDevice) ...[
+                StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+                  stream:
+                      SchoolDeviceAccessService.watchRegistryDoc(_schoolCode),
+                  builder: (context, regSnap) {
+                    final regData = regSnap.data?.data();
+                    final regOwner = (regData?['ownerDeviceId'] ?? '')
+                        .toString()
+                        .trim()
+                        .toUpperCase();
+                    final regAllowed =
+                        SchoolDeviceAccessService.normalizeDeviceList(
+                            regData?['allowedDevices']);
+                    final regPending =
+                        SchoolDeviceAccessService.normalizeDeviceList(
+                            regData?['pendingDevices']);
+                    return StreamBuilder<QuerySnapshot>(
+                      stream: FirebaseFirestore.instance
+                          .collection('schools')
+                          .doc(_schoolCode)
+                          .collection('devices')
+                          .snapshots(),
+                      builder: (context, snapshot) {
+                        final activeIds = <String>{
+                          if (regOwner.isNotEmpty) regOwner,
+                          ...regAllowed,
+                        };
+                        final pendingIds = <String>{...regPending};
+                        if (snapshot.hasData) {
+                          for (final d in snapshot.data!.docs) {
+                            final st =
+                                ((d.data() as Map<String, dynamic>)['status'] ??
+                                        '')
+                                    .toString();
+                            final id = d.id.trim().toUpperCase();
+                            if (st == 'approved') {
+                              activeIds.add(id);
+                            } else if (st == 'pending') {
+                              pendingIds.add(id);
+                            }
+                          }
+                        }
+                        final activeCount = activeIds.length;
+                        final pendingCount = pendingIds.length;
+                        return Column(
+                          children: [
+                            Card(
+                              color: AppThemeHelper.surface(context),
+                              child: ListTile(
+                                leading: const Icon(Icons.people,
+                                    color: Color(0xFF3B82F6)),
+                                title: Text('الأعضاء المشتركين والأجهزة',
+                                    style: TextStyle(
+                                        color:
+                                            AppThemeHelper.textPrimary(context),
+                                        fontWeight: FontWeight.bold)),
+                                subtitle: Text(
+                                    'الأعضاء المفعّلون حالياً: ($activeCount هاتف مفعل)',
+                                    style: TextStyle(
+                                        color: AppThemeHelper.accentSubLink(
+                                            context),
+                                        fontSize: 12)),
+                                trailing: Icon(Icons.arrow_forward_ios,
+                                    size: 16,
+                                    color:
+                                        AppThemeHelper.textSecondary(context)),
+                                onTap: () =>
+                                    _showActiveDevicesListDialog(context),
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Card(
+                              color: AppThemeHelper.surface(context),
+                              child: ListTile(
+                                leading: Icon(Icons.devices,
+                                    color: pendingCount > 0
+                                        ? Colors.orange
+                                        : Colors.grey),
+                                title: Text('طلبات الأجهزة الجديدة',
+                                    style: TextStyle(
+                                        color:
+                                            AppThemeHelper.textPrimary(context),
+                                        fontWeight: FontWeight.bold)),
+                                subtitle: Text(
+                                  pendingCount > 0
+                                      ? '⚠️ توجد طلبات معلقة بانتظار موافقتك ($pendingCount)'
+                                      : 'لا توجد طلبات معلقة حالياً',
+                                  style: TextStyle(
+                                    color: pendingCount > 0
+                                        ? AppThemeHelper.accentTitle(context)
+                                        : AppThemeHelper.textSecondary(context),
+                                    fontSize: 12,
+                                  ),
+                                ),
+                                trailing: Icon(Icons.arrow_forward_ios,
+                                    size: 16,
+                                    color:
+                                        AppThemeHelper.textSecondary(context)),
+                                onTap: () => _showPendingDevicesDialog(context),
+                              ),
+                            ),
+                          ],
+                        );
+                      },
                     );
                   },
                 ),
@@ -1996,26 +2611,72 @@ $historyText
                   final isLight = mode == ThemeMode.light;
                   return Card(
                     color: AppThemeHelper.surface(context),
-                    child: SwitchListTile(
-                      secondary: Icon(
-                        isLight ? Icons.light_mode : Icons.dark_mode,
-                        color: AppThemeHelper.accentTitle(context),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      side: BorderSide(color: AppThemeHelper.border(context)),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                isLight ? Icons.light_mode : Icons.dark_mode,
+                                color: AppThemeHelper.accentTitle(context),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text('مظهر التطبيق',
+                                        style: TextStyle(
+                                            color: AppThemeHelper.textPrimary(
+                                                context),
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 14)),
+                                    Text(
+                                      isLight
+                                          ? 'الوضع الفاتح الاحترافي مفعّل حالياً'
+                                          : 'الوضع الليلي المريح مفعّل حالياً',
+                                      style: TextStyle(
+                                          color: AppThemeHelper.textSecondary(
+                                              context),
+                                          fontSize: 11.5),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          SizedBox(
+                            width: double.infinity,
+                            child: SegmentedButton<ThemeMode>(
+                              segments: const [
+                                ButtonSegment<ThemeMode>(
+                                  value: ThemeMode.light,
+                                  icon: Icon(Icons.wb_sunny_rounded, size: 18),
+                                  label: Text('الوضع الفاتح'),
+                                ),
+                                ButtonSegment<ThemeMode>(
+                                  value: ThemeMode.dark,
+                                  icon: Icon(Icons.nightlight_round, size: 18),
+                                  label: Text('الوضع الليلي'),
+                                ),
+                              ],
+                              selected: {
+                                isLight ? ThemeMode.light : ThemeMode.dark
+                              },
+                              onSelectionChanged: (selection) {
+                                ThemeModeService.setMode(selection.first);
+                              },
+                            ),
+                          ),
+                        ],
                       ),
-                      title: Text('مظهر التطبيق (ليلي / فاتح)',
-                          style: TextStyle(
-                              color: AppThemeHelper.textPrimary(context),
-                              fontWeight: FontWeight.bold)),
-                      subtitle: Text(
-                        isLight
-                            ? 'الوضع الفاتح مفعّل حالياً'
-                            : 'الوضع الليلي مفعّل حالياً',
-                        style: TextStyle(
-                            color: AppThemeHelper.textSecondary(context),
-                            fontSize: 12),
-                      ),
-                      value: isLight,
-                      onChanged: (val) => ThemeModeService.setMode(
-                          val ? ThemeMode.light : ThemeMode.dark),
                     ),
                   );
                 },
@@ -2087,9 +2748,12 @@ $historyText
       builder: (ctx) => Directionality(
         textDirection: TextDirection.rtl,
         child: AlertDialog(
-          backgroundColor: const Color(0xFF1F2937),
-          title: const Text('🔐 الرقم السري لمسح البيانات',
-              style: TextStyle(color: Color(0xFFFDE047), fontSize: 15)),
+          backgroundColor: AppThemeHelper.surface(ctx),
+          title: Text('🔐 الرقم السري لمسح البيانات',
+              style: TextStyle(
+                  color: AppThemeHelper.accentTitle(ctx),
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold)),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -2098,11 +2762,11 @@ $historyText
                   controller: oldPinCtrl,
                   obscureText: true,
                   keyboardType: TextInputType.number,
-                  style: const TextStyle(color: Colors.white),
-                  decoration: const InputDecoration(
+                  style: TextStyle(color: AppThemeHelper.textPrimary(ctx)),
+                  decoration: InputDecoration(
                       labelText: 'الرقم السري الحالي',
                       filled: true,
-                      fillColor: Color(0xFF111827)),
+                      fillColor: AppThemeHelper.surfaceAlt(ctx)),
                 ),
                 const SizedBox(height: 8),
               ],
@@ -2110,30 +2774,31 @@ $historyText
                 controller: newPinCtrl,
                 obscureText: true,
                 keyboardType: TextInputType.number,
-                style: const TextStyle(color: Colors.white),
-                decoration: const InputDecoration(
+                style: TextStyle(color: AppThemeHelper.textPrimary(ctx)),
+                decoration: InputDecoration(
                     labelText: 'الرقم السري الجديد (4 أرقام على الأقل)',
                     filled: true,
-                    fillColor: Color(0xFF111827)),
+                    fillColor: AppThemeHelper.surfaceAlt(ctx)),
               ),
               const SizedBox(height: 8),
               TextField(
                 controller: confirmPinCtrl,
                 obscureText: true,
                 keyboardType: TextInputType.number,
-                style: const TextStyle(color: Colors.white),
-                decoration: const InputDecoration(
+                style: TextStyle(color: AppThemeHelper.textPrimary(ctx)),
+                decoration: InputDecoration(
                     labelText: 'تأكيد الرقم السري الجديد',
                     filled: true,
-                    fillColor: Color(0xFF111827)),
+                    fillColor: AppThemeHelper.surfaceAlt(ctx)),
               ),
             ],
           ),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(ctx),
-                child:
-                    const Text('إلغاء', style: TextStyle(color: Colors.grey))),
+                child: Text('إلغاء',
+                    style:
+                        TextStyle(color: AppThemeHelper.textSecondary(ctx)))),
             ElevatedButton(
               style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFF15803D)),
@@ -3822,13 +4487,14 @@ class ArjanStudentRobotMascot extends StatefulWidget {
 class _ArjanStudentRobotMascotState extends State<ArjanStudentRobotMascot>
     with SingleTickerProviderStateMixin {
   late final AnimationController _ctrl;
+  bool _hovered = false;
 
   @override
   void initState() {
     super.initState();
     _ctrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 2800),
+      duration: const Duration(milliseconds: 3400),
     )..repeat();
   }
 
@@ -3845,65 +4511,94 @@ class _ArjanStudentRobotMascotState extends State<ArjanStudentRobotMascot>
       onTap: widget.onTap,
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
-        child: AnimatedBuilder(
-          animation: _ctrl,
-          builder: (_, __) {
-            final t = _ctrl.value;
-            final breathOffset = math.sin(t * math.pi * 2) * 3.0;
-            final bubbleOffset = math.sin(t * math.pi * 2 - 0.6) * 2.0;
-            // رمش خفيف للعينين مرة كل دورة
-            final bool isBlinking = t > 0.88 && t < 0.94;
-            final double pencilWave = math.sin(t * math.pi * 6) * 1.0;
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: AnimatedScale(
+          scale: _hovered ? 1.09 : 1.0,
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          child: AnimatedBuilder(
+            animation: _ctrl,
+            builder: (_, __) {
+              final t = _ctrl.value;
+              final floatOffset = math.sin(t * math.pi * 2) * 3.8;
+              final bubbleOffset = math.sin(t * math.pi * 2 - 0.5) * 2.0;
+              final bool isBlinking = t > 0.86 && t < 0.92;
+              final double pulse = (math.sin(t * math.pi * 4) + 1) * 0.5;
+              final double ringAngle = t * math.pi * 2;
 
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Transform.translate(
-                  offset: Offset(0, bubbleOffset),
-                  child: Container(
-                    padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: light
-                          ? const Color(0xFF1D4ED8)
-                          : const Color(0xFFFDE047),
-                      borderRadius: BorderRadius.circular(12),
-                      boxShadow: const [
-                        BoxShadow(
-                          color: Color(0x40000000),
-                          blurRadius: 6,
-                          offset: Offset(0, 2),
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // فقاعة عصرية بتدرج زجاجي أنيق
+                  Transform.translate(
+                    offset: Offset(0, bubbleOffset),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 11, vertical: 4),
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: light
+                              ? const [Color(0xFF0F172A), Color(0xFF1E3A8A)]
+                              : const [Color(0xFF0EA5E9), Color(0xFF06B6D4)],
                         ),
-                      ],
-                    ),
-                    child: Text(
-                      'اسألني!',
-                      style: TextStyle(
-                        color: light ? Colors.white : const Color(0xFF111827),
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.bold,
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.35),
+                          width: 0.9,
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: (light
+                                    ? const Color(0xFF1E40AF)
+                                    : const Color(0xFF06B6D4))
+                                .withValues(alpha: 0.35 + pulse * 0.15),
+                            blurRadius: 12,
+                            offset: const Offset(0, 4),
+                          ),
+                        ],
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.auto_awesome,
+                              color: Color(0xFFFDE047), size: 11.5),
+                          SizedBox(width: 4),
+                          Text(
+                            'المساعد الذكي',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 10.2,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.2,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
-                ),
-                const SizedBox(height: 2),
-                Transform.translate(
-                  offset: Offset(0, breathOffset),
-                  child: SizedBox(
-                    width: 78,
-                    height: 82,
-                    child: CustomPaint(
-                      painter: _StudentRobotPainter(
-                        isBlinking: isBlinking,
-                        pencilWave: pencilWave,
-                        isLight: light,
+                  const SizedBox(height: 3),
+                  // مجسم الروبوت العصري بتظليل ثلاثي الأبعاد وهالة ضوئية ناعمة
+                  Transform.translate(
+                    offset: Offset(0, floatOffset),
+                    child: SizedBox(
+                      width: 82,
+                      height: 86,
+                      child: CustomPaint(
+                        painter: _StudentRobotPainter(
+                          isBlinking: isBlinking,
+                          pulse: pulse,
+                          ringAngle: ringAngle,
+                          isLight: light,
+                          isHovered: _hovered,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ],
-            );
-          },
+                ],
+              );
+            },
+          ),
         ),
       ),
     );
@@ -3912,222 +4607,341 @@ class _ArjanStudentRobotMascotState extends State<ArjanStudentRobotMascot>
 
 class _StudentRobotPainter extends CustomPainter {
   final bool isBlinking;
-  final double pencilWave;
+  final double pulse;
+  final double ringAngle;
   final bool isLight;
+  final bool isHovered;
 
   const _StudentRobotPainter({
     required this.isBlinking,
-    required this.pencilWave,
+    required this.pulse,
+    required this.ringAngle,
     required this.isLight,
+    required this.isHovered,
   });
 
   @override
   void paint(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
+    final center = Offset(w * 0.5, h * 0.44);
 
-    final shadowPaint = Paint()..color = const Color(0x33000000);
+    // 1. هالة ضوئية محيطية ناعمة (Ambient Glow)
+    final glowRadius = w * (isHovered ? 0.52 : 0.46);
+    canvas.drawCircle(
+      center,
+      glowRadius,
+      Paint()
+        ..shader = RadialGradient(
+          colors: [
+            const Color(0xFF06B6D4).withValues(alpha: 0.22 + pulse * 0.14),
+            const Color(0xFF3B82F6).withValues(alpha: 0.08),
+            Colors.transparent,
+          ],
+        ).createShader(Rect.fromCircle(center: center, radius: glowRadius)),
+    );
+
+    // 2. ظل ناعم عائم أسفل الروبوت
     canvas.drawOval(
       Rect.fromCenter(
-        center: Offset(w * 0.5, h * 0.94),
-        width: w * 0.58,
-        height: h * 0.08,
+        center: Offset(w * 0.5, h * 0.92),
+        width: w * (0.44 - pulse * 0.05),
+        height: h * 0.065,
       ),
-      shadowPaint,
+      Paint()
+        ..color = Colors.black.withValues(alpha: isLight ? 0.18 : 0.40)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5),
     );
 
-    // 1. المحفظة المدرسية خلف ظهر الروبوت
-    final bagPaint = Paint()..color = const Color(0xFFEA580C);
-    final bagDarkPaint = Paint()..color = const Color(0xFF9A3412);
+    // 3. حلقة هولوغرامية دوّارة مائلة خلف الرأس والجسم
+    canvas.save();
+    canvas.translate(w * 0.5, h * 0.58);
+    canvas.rotate(-0.18);
+    final orbitRect =
+        Rect.fromCenter(center: Offset.zero, width: w * 0.86, height: h * 0.20);
+    canvas.drawOval(
+      orbitRect,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.4
+        ..color = const Color(0xFF38BDF8).withValues(alpha: 0.45),
+    );
+    // نقطة مضيئة تدور حول الحلقة
+    final dotX = math.cos(ringAngle) * (w * 0.43);
+    final dotY = math.sin(ringAngle) * (h * 0.10);
+    canvas.drawCircle(
+      Offset(dotX, dotY),
+      3.4,
+      Paint()
+        ..color = const Color(0xFF67E8F9)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2.5),
+    );
+    canvas.drawCircle(Offset(dotX, dotY), 1.9, Paint()..color = Colors.white);
+    canvas.restore();
+
+    // 4. سماعات جانبية معدنية أنيقة بتدرج أزرق/سماوي
+    final earPaint = Paint()
+      ..shader = const LinearGradient(
+        colors: [Color(0xFF0284C7), Color(0xFF0F172A)],
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+      ).createShader(Rect.fromLTWH(w * 0.14, h * 0.24, w * 0.72, h * 0.18));
     canvas.drawRRect(
       RRect.fromRectAndRadius(
-        Rect.fromLTWH(w * 0.14, h * 0.48, w * 0.22, h * 0.30),
+        Rect.fromLTWH(w * 0.135, h * 0.26, w * 0.085, h * 0.145),
         const Radius.circular(6),
       ),
-      bagPaint,
+      earPaint,
     );
     canvas.drawRRect(
       RRect.fromRectAndRadius(
-        Rect.fromLTWH(w * 0.14, h * 0.48, w * 0.22, h * 0.10),
-        const Radius.circular(5),
+        Rect.fromLTWH(w * 0.78, h * 0.26, w * 0.085, h * 0.145),
+        const Radius.circular(6),
       ),
-      bagDarkPaint,
+      earPaint,
     );
-
-    // 2. الجسم (روبوت أبيض/سماوي لطيف)
-    final bodyPaint = Paint()..color = const Color(0xFFE0F2FE);
-    final borderPaint = Paint()
-      ..color = isLight ? const Color(0xFF0369A1) : const Color(0xFF38BDF8)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.0;
-
-    final torsoRect = RRect.fromRectAndRadius(
-      Rect.fromLTWH(w * 0.27, h * 0.48, w * 0.46, h * 0.34),
-      const Radius.circular(11),
-    );
-    canvas.drawRRect(torsoRect, bodyPaint);
-    canvas.drawRRect(torsoRect, borderPaint);
-
-    // حزام المحفظة فوق الكتف
-    final strapPaint = Paint()
-      ..color = const Color(0xFFEA580C)
-      ..strokeWidth = 3.2
+    // خط إضاءة صغير على السماعات
+    final earLed = Paint()
+      ..color = const Color(0xFF38BDF8).withValues(alpha: 0.65 + pulse * 0.35)
+      ..strokeWidth = 1.6
       ..strokeCap = StrokeCap.round;
     canvas.drawLine(
-        Offset(w * 0.31, h * 0.49), Offset(w * 0.33, h * 0.69), strapPaint);
-
-    // 3. الرقبة والرأس والهوائي
-    final accentPaint = Paint()..color = const Color(0xFF0EA5E9);
+        Offset(w * 0.165, h * 0.30), Offset(w * 0.165, h * 0.365), earLed);
     canvas.drawLine(
-      Offset(w * 0.5, h * 0.14),
-      Offset(w * 0.5, h * 0.05),
+        Offset(w * 0.835, h * 0.30), Offset(w * 0.835, h * 0.365), earLed);
+
+    // 5. الجسد الأملس الانسيابي (Ceramic Metallic Gradient)
+    final bodyPath = Path()
+      ..moveTo(w * 0.30, h * 0.56)
+      ..quadraticBezierTo(w * 0.50, h * 0.52, w * 0.70, h * 0.56)
+      ..quadraticBezierTo(w * 0.75, h * 0.77, w * 0.50, h * 0.82)
+      ..quadraticBezierTo(w * 0.25, h * 0.77, w * 0.30, h * 0.56)
+      ..close();
+    final bodyRect = Rect.fromLTWH(w * 0.24, h * 0.52, w * 0.52, h * 0.32);
+    canvas.drawPath(
+      bodyPath,
       Paint()
-        ..color = const Color(0xFF38BDF8)
-        ..strokeWidth = 2.4,
+        ..shader = const LinearGradient(
+          colors: [Color(0xFFFFFFFF), Color(0xFFE0F2FE), Color(0xFFBAE6FD)],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ).createShader(bodyRect),
+    );
+    canvas.drawPath(
+      bodyPath,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.5
+        ..color = const Color(0xFF0284C7).withValues(alpha: 0.45),
+    );
+
+    // قلب الطاقة الذكي (AI Core) في وسط الصدر
+    final coreCenter = Offset(w * 0.50, h * 0.67);
+    canvas.drawCircle(
+      coreCenter,
+      8.5,
+      Paint()
+        ..color = const Color(0xFF0EA5E9).withValues(alpha: 0.28 + pulse * 0.25)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4),
     );
     canvas.drawCircle(
-      Offset(w * 0.5, h * 0.05),
-      4.0,
-      Paint()..color = const Color(0xFFFDE047),
+      coreCenter,
+      5.8,
+      Paint()
+        ..shader = const RadialGradient(
+          colors: [Color(0xFFFFFFFF), Color(0xFF38BDF8), Color(0xFF0284C7)],
+        ).createShader(Rect.fromCircle(center: coreCenter, radius: 5.8)),
     );
 
-    // أذنان جانبيتان
+    // ذراعان عائمتان أنيقتان (Floating Capsule Arms)
+    final armPaint = Paint()
+      ..shader = const LinearGradient(
+        colors: [Color(0xFFF8FAFC), Color(0xFFCBD5E1)],
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+      ).createShader(Rect.fromLTWH(w * 0.14, h * 0.55, w * 0.72, h * 0.20));
     canvas.drawRRect(
       RRect.fromRectAndRadius(
-        Rect.fromLTWH(w * 0.18, h * 0.24, w * 0.08, h * 0.12),
-        const Radius.circular(4),
+        Rect.fromLTWH(w * 0.16, h * 0.58, w * 0.085, h * 0.16),
+        const Radius.circular(8),
       ),
-      accentPaint,
+      armPaint,
     );
     canvas.drawRRect(
       RRect.fromRectAndRadius(
-        Rect.fromLTWH(w * 0.74, h * 0.24, w * 0.08, h * 0.12),
-        const Radius.circular(4),
+        Rect.fromLTWH(w * 0.755, h * 0.58, w * 0.085, h * 0.16),
+        const Radius.circular(8),
       ),
-      accentPaint,
+      armPaint,
     );
 
-    final headRect = RRect.fromRectAndRadius(
-      Rect.fromLTWH(w * 0.23, h * 0.14, w * 0.54, h * 0.32),
+    // 6. الهوائي المضيء فوق الرأس
+    canvas.drawLine(
+      Offset(w * 0.50, h * 0.14),
+      Offset(w * 0.50, h * 0.065),
+      Paint()
+        ..color = const Color(0xFF0284C7)
+        ..strokeWidth = 2.2
+        ..strokeCap = StrokeCap.round,
+    );
+    canvas.drawCircle(
+      Offset(w * 0.50, h * 0.055),
+      5.8,
+      Paint()
+        ..color = const Color(0xFF38BDF8).withValues(alpha: 0.35 + pulse * 0.35)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4),
+    );
+    canvas.drawCircle(
+      Offset(w * 0.50, h * 0.055),
+      3.5,
+      Paint()..color = const Color(0xFF67E8F9),
+    );
+    canvas.drawCircle(
+      Offset(w * 0.492, h * 0.048),
+      1.3,
+      Paint()..color = Colors.white,
+    );
+
+    // 7. الرأس البيضاوي الانسيابي الفاخر (Ceramic White-Ice 3D Shell)
+    final headRect = Rect.fromLTWH(w * 0.20, h * 0.14, w * 0.60, h * 0.38);
+    final headRRect = RRect.fromRectAndRadius(
+      headRect,
+      const Radius.circular(20),
+    );
+    canvas.drawRRect(
+      headRRect,
+      Paint()
+        ..shader = const LinearGradient(
+          colors: [Color(0xFFFFFFFF), Color(0xFFEFF6FF), Color(0xFFBFDBFE)],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ).createShader(headRect),
+    );
+    canvas.drawRRect(
+      headRRect,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6
+        ..color = const Color(0xFF0284C7).withValues(alpha: 0.50),
+    );
+
+    // لمعة علوية للرأس (Specular Rim Highlight)
+    canvas.drawArc(
+      Rect.fromLTWH(w * 0.26, h * 0.165, w * 0.36, h * 0.10),
+      math.pi * 1.12,
+      math.pi * 0.65,
+      false,
+      Paint()
+        ..color = Colors.white.withValues(alpha: 0.85)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.4
+        ..strokeCap = StrokeCap.round,
+    );
+
+    // 8. شاشة الوجه الزجاجية الداكنة (Obsidian OLED Visor)
+    final visorRect = Rect.fromLTWH(w * 0.26, h * 0.22, w * 0.48, h * 0.235);
+    final visorRRect = RRect.fromRectAndRadius(
+      visorRect,
       const Radius.circular(13),
     );
-    canvas.drawRRect(headRect, bodyPaint);
-    canvas.drawRRect(headRect, borderPaint);
-
-    // شاشة الوجه الداكنة
-    final visorRect = RRect.fromRectAndRadius(
-      Rect.fromLTWH(w * 0.29, h * 0.20, w * 0.42, h * 0.20),
-      const Radius.circular(8),
+    canvas.drawRRect(
+      visorRRect,
+      Paint()
+        ..shader = const LinearGradient(
+          colors: [Color(0xFF020617), Color(0xFF0F172A), Color(0xFF1E293B)],
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+        ).createShader(visorRect),
     );
-    canvas.drawRRect(visorRect, Paint()..color = const Color(0xFF0F172A));
+    canvas.drawRRect(
+      visorRRect,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0
+        ..color = const Color(0xFF38BDF8).withValues(alpha: 0.45),
+    );
 
-    // العينان مع حركة الرمش
-    final eyePaint = Paint()..color = const Color(0xFF38BDF8);
+    // 9. العينان الرقميتان المضيئتان (LED Eyes with Soft Glow & Blink)
+    final leftEyeCenter = Offset(w * 0.40, h * 0.325);
+    final rightEyeCenter = Offset(w * 0.60, h * 0.325);
     if (isBlinking) {
-      final blinkLine = Paint()
+      final blinkPaint = Paint()
         ..color = const Color(0xFF38BDF8)
-        ..strokeWidth = 2.2
+        ..strokeWidth = 2.4
         ..strokeCap = StrokeCap.round;
       canvas.drawLine(
-          Offset(w * 0.36, h * 0.29), Offset(w * 0.44, h * 0.29), blinkLine);
+        Offset(leftEyeCenter.dx - 4.8, leftEyeCenter.dy),
+        Offset(leftEyeCenter.dx + 4.8, leftEyeCenter.dy),
+        blinkPaint,
+      );
       canvas.drawLine(
-          Offset(w * 0.56, h * 0.29), Offset(w * 0.64, h * 0.29), blinkLine);
+        Offset(rightEyeCenter.dx - 4.8, rightEyeCenter.dy),
+        Offset(rightEyeCenter.dx + 4.8, rightEyeCenter.dy),
+        blinkPaint,
+      );
     } else {
-      canvas.drawCircle(Offset(w * 0.40, h * 0.28), 3.8, eyePaint);
-      canvas.drawCircle(Offset(w * 0.60, h * 0.28), 3.8, eyePaint);
-      canvas.drawCircle(
-          Offset(w * 0.415, h * 0.27), 1.4, Paint()..color = Colors.white);
-      canvas.drawCircle(
-          Offset(w * 0.615, h * 0.27), 1.4, Paint()..color = Colors.white);
+      for (final eye in [leftEyeCenter, rightEyeCenter]) {
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromCenter(center: eye, width: 10.2, height: 11.4),
+            const Radius.circular(5),
+          ),
+          Paint()
+            ..color = const Color(0xFF38BDF8).withValues(alpha: 0.40)
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4),
+        );
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromCenter(center: eye, width: 8.6, height: 9.8),
+            const Radius.circular(4.3),
+          ),
+          Paint()
+            ..shader = const LinearGradient(
+              colors: [Color(0xFFA5F3FC), Color(0xFF0EA5E9)],
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+            ).createShader(
+              Rect.fromCenter(center: eye, width: 8.6, height: 9.8),
+            ),
+        );
+        // بريق داخلي أبيض ناعم
+        canvas.drawCircle(
+          Offset(eye.dx - 1.5, eye.dy - 2.0),
+          1.7,
+          Paint()..color = Colors.white,
+        );
+      }
     }
 
-    // ابتسامة لطيفة
+    // ابتسامة رقمية أنيقة متوهجة باللون الزمردي
     final smilePath = Path()
-      ..moveTo(w * 0.43, h * 0.35)
-      ..quadraticBezierTo(w * 0.50, h * 0.39, w * 0.57, h * 0.35);
+      ..moveTo(w * 0.435, h * 0.398)
+      ..quadraticBezierTo(w * 0.50, h * 0.430, w * 0.565, h * 0.398);
     canvas.drawPath(
       smilePath,
       Paint()
         ..color = const Color(0xFF34D399)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.9
+        ..strokeWidth = 2.0
         ..strokeCap = StrokeCap.round,
     );
 
-    // 4. الأرجل
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromLTWH(w * 0.35, h * 0.80, w * 0.11, h * 0.12),
-        const Radius.circular(4),
-      ),
-      accentPaint,
-    );
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromLTWH(w * 0.54, h * 0.80, w * 0.11, h * 0.12),
-        const Radius.circular(4),
-      ),
-      accentPaint,
-    );
-
-    // 5. كتاب مفتوح أمام الروبوت
-    final bookCover = Paint()..color = const Color(0xFF1D4ED8);
-    final bookPage = Paint()..color = Colors.white;
-    final leftPage = Path()
-      ..moveTo(w * 0.50, h * 0.67)
-      ..lineTo(w * 0.28, h * 0.63)
-      ..lineTo(w * 0.28, h * 0.78)
-      ..lineTo(w * 0.50, h * 0.82)
-      ..close();
-    final rightPage = Path()
-      ..moveTo(w * 0.50, h * 0.67)
-      ..lineTo(w * 0.76, h * 0.63)
-      ..lineTo(w * 0.76, h * 0.78)
-      ..lineTo(w * 0.50, h * 0.82)
-      ..close();
-    canvas.drawPath(leftPage, bookPage);
-    canvas.drawPath(rightPage, bookPage);
-    canvas.drawPath(
-      leftPage,
-      Paint()
-        ..color = bookCover.color
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.6,
-    );
-    canvas.drawPath(
-      rightPage,
-      Paint()
-        ..color = bookCover.color
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.6,
-    );
-
-    // 6. اليد والقلم المتحرك أثناء الكتابة
-    final px = w * 0.64 + pencilWave * 4.2;
-    final py = h * 0.69 - pencilWave.abs() * 2.0;
+    // انعكاس زجاجي قطري خفيف على الشاشة
     canvas.drawLine(
-      Offset(px, py),
-      Offset(px + 13, py - 12),
+      Offset(w * 0.31, h * 0.245),
+      Offset(w * 0.38, h * 0.295),
       Paint()
-        ..color = const Color(0xFFF59E0B)
-        ..strokeWidth = 3.8
+        ..color = Colors.white.withValues(alpha: 0.14)
+        ..strokeWidth = 2.6
         ..strokeCap = StrokeCap.round,
-    );
-    canvas.drawCircle(
-      Offset(px, py),
-      1.8,
-      Paint()..color = const Color(0xFF111827),
-    );
-    canvas.drawCircle(
-      Offset(px + 6, py - 5),
-      4.5,
-      Paint()..color = const Color(0xFF38BDF8),
     );
   }
 
   @override
   bool shouldRepaint(covariant _StudentRobotPainter oldDelegate) =>
       oldDelegate.isBlinking != isBlinking ||
-          oldDelegate.pencilWave != pencilWave ||
-          oldDelegate.isLight != isLight;
+      oldDelegate.pulse != pulse ||
+      oldDelegate.ringAngle != ringAngle ||
+      oldDelegate.isLight != isLight ||
+      oldDelegate.isHovered != isHovered;
 }
