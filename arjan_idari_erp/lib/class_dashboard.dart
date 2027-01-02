@@ -12,9 +12,6 @@ class _DashboardPageState extends State<DashboardPage> {
   void initState() {
     super.initState();
     _loadGlobalDataToMemory();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      GitHubInAppUpdater.checkAndInstallUpdate(context, silentIfLatest: true);
-    });
   }
 
 // 1. نافذة الانتظار (محدثة لتقبل عنوان ورسالة مخصصة لكل ملف)

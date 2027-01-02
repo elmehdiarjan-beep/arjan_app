@@ -1751,7 +1751,7 @@ $historyText
                   aiSummary: fb.summary,
                   schoolCode: _schoolCode,
                   userRole: 'admin',
-                  appVersion: GitHubInAppUpdater.currentVersion,
+                  appVersion: kAppVersion,
                 ));
                 if (!cleaned.contains('فريق التطوير')) {
                   cleaned =
@@ -2699,7 +2699,7 @@ $historyText
                               () => _showDeveloperAiCard = !_showDeveloperAiCard);
                     },
                     child: Text(
-                      'التدبير الإداري - الإصدار v${GitHubInAppUpdater.currentVersion}',
+                      'التدبير الإداري - الإصدار v$kAppVersion',
                       style: TextStyle(
                           color: AppThemeHelper.textSecondary(context),
                           fontSize: 12),

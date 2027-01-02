@@ -27,6 +27,7 @@ class _ForceUpdateGateState extends State<ForceUpdateGate> {
       'https://api.github.com/repos/elmehdiarjan-beep/arjan_app/releases/latest';
 
   int? _currentBuild;
+  String _currentSemVer = '';
   String _currentVersion = '';
 
   bool _isUpdating = false;
@@ -36,6 +37,17 @@ class _ForceUpdateGateState extends State<ForceUpdateGate> {
   String _statusText = '';
   String _errorText = '';
 
+  static String stripBuildSuffix(String version) =>
+      version.trim().replaceFirst(RegExp(r'^[vV]'), '').split('+').first.trim();
+
+  static int _parseBuildNumber(dynamic raw) {
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    final text = '${raw ?? ''}'.trim();
+    if (text.isEmpty) return 0;
+    return int.tryParse(text) ?? (double.tryParse(text)?.toInt() ?? 0);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -44,10 +56,18 @@ class _ForceUpdateGateState extends State<ForceUpdateGate> {
 
   Future<void> _loadPackageInfo() async {
     final info = await PackageInfo.fromPlatform();
+    final rawVersion = info.version.trim();
+    final cleanVersion = stripBuildSuffix(rawVersion);
+    final rawBuild = info.buildNumber.trim().isNotEmpty
+        ? info.buildNumber.trim()
+        : (rawVersion.contains('+') ? rawVersion.split('+').last.trim() : '');
+    final parsedBuild = _parseBuildNumber(rawBuild);
     if (!mounted) return;
     setState(() {
-      _currentBuild = int.tryParse(info.buildNumber) ?? 0;
-      _currentVersion = '${info.version}+${info.buildNumber}';
+      _currentBuild = parsedBuild;
+      _currentSemVer = cleanVersion;
+      _currentVersion =
+          parsedBuild > 0 ? '$cleanVersion+$parsedBuild' : cleanVersion;
     });
   }
 
@@ -418,12 +438,20 @@ if (Test-Path -LiteralPath \$exePath) {
           return widget.child;
         }
 
-        final minBuild = int.tryParse('${rawApp['min_build'] ?? 0}') ?? 0;
-        if (_currentBuild! >= minBuild) {
+        final minBuild = _parseBuildNumber(rawApp['min_build']);
+        final needsUpdate = minBuild > 0 && _currentBuild! < minBuild;
+        if (!needsUpdate) {
           return widget.child;
         }
 
-        final latestVersion = (rawApp['latest_version'] ?? '').toString();
+        final latestVersion = (rawApp['latest_version'] ?? '').toString().trim();
+        final latestSemVer = stripBuildSuffix(latestVersion);
+        final currentDisplayVersion =
+            latestVersion.contains('+') || latestSemVer == _currentSemVer
+                ? _currentVersion
+                : _currentSemVer;
+        final latestDisplayVersion =
+            latestVersion.isNotEmpty ? latestVersion : 'build $minBuild';
         final notes = (rawApp['release_notes'] ?? '').toString();
         final downloadUrl = _pickPlatformUrl(rawApp);
 
@@ -480,7 +508,7 @@ if (Test-Path -LiteralPath \$exePath) {
                         ),
                         const SizedBox(height: 8),
                         Text(
-                          'نسختك الحالية ($_currentVersion) قديمة. المرجو التحديث إلى الإصدار ($latestVersion) لمواصلة العمل.',
+                          'نسختك الحالية ($currentDisplayVersion) قديمة. المرجو التحديث إلى الإصدار ($latestDisplayVersion) لمواصلة العمل.',
                           textAlign: TextAlign.center,
                           style: const TextStyle(
                             color: Color(0xFFCBD5E1),
