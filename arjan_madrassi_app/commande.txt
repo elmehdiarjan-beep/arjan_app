@@ -1,0 +1,88 @@
+taskkill /F /IM dart.exe
+taskkill /f /im java.exe
+taskkill /f /im javaw.exe
+taskkill /f /im msedge.exe
+
+Remove-Item -Path "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
+
+Get-ChildItem -Path "$env:TEMP" -Recurse -Force -ErrorAction SilentlyContinue | Remove-Item -Force -Recurse -ErrorAction SilentlyContinue
+
+
+Remove-Item pubspec.lock -ErrorAction SilentlyContinue
+
+$env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"
+Remove-Item -Force "android\app\src\main\java\io\flutter\plugins\GeneratedPluginRegistrant.java" -ErrorAction SilentlyContinue
+flutter.bat clean
+Remove-Item -Recurse -Force "android\.gradle" -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force "android\app\build" -ErrorAction SilentlyContinue
+flutter.bat pub get
+flutter.bat build apk --release
+
+
+
+flutter.bat pub upgrade --major-versions
+
+
+$env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"
+cd android
+.\gradlew.bat --stop
+cd ..
+flutter.bat clean
+flutter.bat build apk --release
+
+
+flutter.bat clean
+flutter.bat pub get
+$env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"
+flutter.bat build apk --release
+
+
+flutter.bat run
+
+
+dart pub global deactivate flutterfire_cli
+dart pub global activate flutterfire_cli
+
+$env:Path += ";C:\Users\ARJANHO\AppData\Local\Pub\Cache\bin"
+flutterfire configure
+
+explorer C:\Users\ARJANHO\AppData\Local\Pub\Cache
+flutter clean
+flutter pub upgrade
+
+
+flutter run -d chrome
+
+
+cd C:\arjan_app
+python gen.py
+
+
+flutter pub cache clean -f
+flutter clean
+flutter pub get
+flutter upgrade
+dart pub global deactivate flutterfire_cli
+dart pub global activate flutterfire_cli
+flutterfire configure
+
+ARJAN-DEV-TEST-2026
+
+
+$env:Path += ";C:\Users\ARJANHO\AppData\Roaming\npm"
+
+
+
+عاوتاني رجعتي ليا
+List>
+
+قلنا ليك كيتقبل غير
+List<dynamic>
+
+
+عاود عطيني التعديلات كاملة
+
+الكود الحالي الذي يسبب المشكلة و التصحيح
+
+
+ماتعطينيش الكود كامل حيث طويل عطيني فقط الجزء القديم و الجزء لي نعوضو و إضافة الأجزاء الجديدة و عطيني البلاصة فين نضيف و لا نمسح الأجزاء القدام

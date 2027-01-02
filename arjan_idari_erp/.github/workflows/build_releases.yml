@@ -1,0 +1,155 @@
+﻿name: Build iOS Releases (All Apps)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag to upload IPA files to (optional)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build_ios_all:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app:
+          - arjan_idari_erp
+          - arjan_madrassi_app
+          - arjan_parent_app
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect app directory layout
+        id: layout
+        run: |
+          APP="${{ matrix.app }}"
+          if [ -d "$APP" ] && [ -f "$APP/pubspec.yaml" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "workdir=$APP" >> "$GITHUB_OUTPUT"
+          elif [ "$APP" = "arjan_idari_erp" ] && [ -f "pubspec.yaml" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "workdir=." >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "workdir=$APP" >> "$GITHUB_OUTPUT"
+            echo "::warning::Directory '$APP' not found in repository. Skipping iOS build for $APP without failing other apps."
+          fi
+
+      - name: Setup Flutter
+        if: steps.layout.outputs.exists == 'true'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Ensure iOS Platform Exists
+        if: steps.layout.outputs.exists == 'true'
+        working-directory: ${{ steps.layout.outputs.workdir }}
+        run: |
+          test -d ios || flutter create --platforms=ios .
+
+      - name: Restore or Stub Missing Firebase Config Safely
+        if: steps.layout.outputs.exists == 'true'
+        working-directory: ${{ steps.layout.outputs.workdir }}
+        env:
+          GOOGLE_SERVICE_INFO_IDARI: ${{ secrets.GOOGLE_SERVICE_INFO_PLIST_IDARI }}
+          GOOGLE_SERVICE_INFO_MADRASSI: ${{ secrets.GOOGLE_SERVICE_INFO_PLIST_MADRASSI }}
+          GOOGLE_SERVICE_INFO_PARENT: ${{ secrets.GOOGLE_SERVICE_INFO_PLIST_PARENT }}
+          FIREBASE_OPTIONS_IDARI: ${{ secrets.FIREBASE_OPTIONS_DART_IDARI }}
+          FIREBASE_OPTIONS_MADRASSI: ${{ secrets.FIREBASE_OPTIONS_DART_MADRASSI }}
+          FIREBASE_OPTIONS_PARENT: ${{ secrets.FIREBASE_OPTIONS_DART_PARENT }}
+        run: |
+          APP="${{ matrix.app }}"
+          mkdir -p ios/Runner
+
+          # Select per-app secrets
+          case "$APP" in
+            arjan_idari_erp)
+              PLIST_B64="$GOOGLE_SERVICE_INFO_IDARI"
+              OPTS_B64="$FIREBASE_OPTIONS_IDARI"
+              ;;
+            arjan_madrassi_app)
+              PLIST_B64="$GOOGLE_SERVICE_INFO_MADRASSI"
+              OPTS_B64="$FIREBASE_OPTIONS_MADRASSI"
+              ;;
+            arjan_parent_app)
+              PLIST_B64="$GOOGLE_SERVICE_INFO_PARENT"
+              OPTS_B64="$FIREBASE_OPTIONS_PARENT"
+              ;;
+          esac
+
+          # Restore GoogleService-Info.plist from secret if missing
+          if [ ! -f "ios/Runner/GoogleService-Info.plist" ]; then
+            if [ -n "$PLIST_B64" ]; then
+              echo "$PLIST_B64" | base64 --decode > ios/Runner/GoogleService-Info.plist
+              echo "Restored ios/Runner/GoogleService-Info.plist from GitHub Secret."
+            else
+              echo "::warning::ios/Runner/GoogleService-Info.plist missing for $APP (no secret set). Continuing unsigned build."
+            fi
+          fi
+
+          # Restore lib/firebase_options.dart from secret if missing
+          if [ ! -f "lib/firebase_options.dart" ]; then
+            if [ -n "$OPTS_B64" ]; then
+              echo "$OPTS_B64" | base64 --decode > lib/firebase_options.dart
+              echo "Restored lib/firebase_options.dart from GitHub Secret."
+            else
+              echo "::warning::lib/firebase_options.dart missing for $APP (no secret set)."
+            fi
+          fi
+
+      - name: Get dependencies
+        if: steps.layout.outputs.exists == 'true'
+        working-directory: ${{ steps.layout.outputs.workdir }}
+        run: flutter pub get
+
+      - name: Build iOS (No Codesign)
+        if: steps.layout.outputs.exists == 'true'
+        working-directory: ${{ steps.layout.outputs.workdir }}
+        run: flutter build ios --release --no-codesign
+
+      - name: Package Unsigned IPA
+        if: steps.layout.outputs.exists == 'true'
+        working-directory: ${{ steps.layout.outputs.workdir }}
+        run: |
+          APP="${{ matrix.app }}"
+          rm -rf Payload "${APP}_ios.ipa"
+          test -d build/ios/iphoneos/Runner.app
+          mkdir -p Payload
+          cp -r build/ios/iphoneos/Runner.app Payload/
+          zip -r "${APP}_ios.ipa" Payload
+          ls -lh "${APP}_ios.ipa"
+
+      - name: Upload iOS Artifact
+        if: steps.layout.outputs.exists == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-${{ matrix.app }}
+          path: ${{ steps.layout.outputs.workdir }}/${{ matrix.app }}_ios.ipa
+          if-no-files-found: warn
+
+      - name: Upload IPA to GitHub Release
+        if: steps.layout.outputs.exists == 'true' && (startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != '')
+        continue-on-error: true
+        working-directory: ${{ steps.layout.outputs.workdir }}
+        run: |
+          APP="${{ matrix.app }}"
+          IPA="${APP}_ios.ipa"
+          if [ -f "$IPA" ]; then
+            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+              gh release upload "$RELEASE_TAG" "$IPA" --clobber
+            else
+              gh release create "$RELEASE_TAG" "$IPA" --title "Release $RELEASE_TAG" --generate-notes
+            fi
+          fi

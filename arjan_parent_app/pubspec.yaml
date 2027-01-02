@@ -1,0 +1,32 @@
+name: arjan_parent_app
+description: "تطبيق التواصل المدرسي لأولياء الأمور - منظومة أرجان"
+publish_to: 'none'
+
+version: 2.1.0+24
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  firebase_core: ^5.1.0
+  cloud_firestore: ^7.1.0
+  shared_preferences: ^2.2.3
+  http: ^1.2.0
+  intl: ^0.20.3
+  cupertino_icons: ^2.0.0
+  mobile_scanner: ^7.5.1
+  crypto: ^3.0.8
+  package_info_plus: ^9.0.1
+  url_launcher: ^6.3.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

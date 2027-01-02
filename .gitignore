@@ -1,0 +1,9 @@
+**/build/
+**/.dart_tool/
+**/ephemeral/
+.git_backup_*/
+releases/
+*.jks
+key.properties
+!**/assets/bin/generate_pdf_word.exe
+**/serviceAccountKey.json
